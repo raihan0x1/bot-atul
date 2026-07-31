@@ -24,25 +24,42 @@ def build_dashboard(
     team_group_id: int,
     dashboard_topic_id: int,
 ) -> str:
+    # Calendar age in the bot timezone — not raw UTC day fractions.
+    local_date = now.astimezone(now.tzinfo).date().isoformat() if now.tzinfo else now.date().isoformat()
     rows = repository.connection.execute(
         """
         SELECT t.number, t.title, t.urgency, t.status, t.assignee_id,
                c.message_id AS dashboard_card_id,
-               CAST(julianday(?) - julianday(created_at) AS INTEGER) AS age_days
+               CAST(
+                   julianday(?) - julianday(date(t.created_at)) AS INTEGER
+               ) AS age_days
         FROM tickets t
         LEFT JOIN ticket_dashboard_cards c ON c.ticket_number = t.number
-        WHERE t.status IN ('Open', 'In Progress')
-        ORDER BY CASE urgency
+        WHERE t.status IN ('Open', 'In Progress', 'Fixed')
+        ORDER BY CASE t.status
+            WHEN 'Open' THEN 1 WHEN 'In Progress' THEN 2 ELSE 3 END,
+            CASE t.urgency
             WHEN 'Critical' THEN 1 WHEN 'High' THEN 2
-            WHEN 'Normal' THEN 3 ELSE 4 END, number
+            WHEN 'Normal' THEN 3 ELSE 4 END, t.number
         """,
-        (now.isoformat(),),
+        (local_date,),
     ).fetchall()
     yesterday = (now.date() - timedelta(days=1)).isoformat()
+    # Only fully closed tickets count as "fixed yesterday". Status Fixed still
+    # needs reporter confirmation and must not look done on the morning board.
     fixed_count = repository.connection.execute(
-        "SELECT COUNT(*) FROM tickets WHERE date(fixed_at) = ?", (yesterday,)
+        """
+        SELECT COUNT(*) FROM tickets
+        WHERE status = 'Closed' AND date(fixed_at) = ?
+        """,
+        (yesterday,),
     ).fetchone()[0]
-    groups: dict[str, list[str]] = {"Open": [], "In Progress": []}
+    groups: dict[str, list[str]] = {
+        "Open": [],
+        "In Progress": [],
+        "Fixed": [],
+    }
+    status_icons = {"Open": "🆕", "In Progress": "🔄", "Fixed": "🛠️"}
     for row in rows:
         link = (
             topic_link(
@@ -58,17 +75,20 @@ def build_dashboard(
             if row["assignee_id"] is not None
             else ""
         )
-        age = f" · {row['age_days']}d" if row["age_days"] else " · Today"
+        age_days = int(row["age_days"] or 0)
+        age = " · Today" if age_days <= 0 else f" · {age_days}d"
         urgency_icon = {
             "Critical": "🚨",
             "High": "🔺",
             "Normal": "▪️",
             "Low": "▫️",
         }.get(str(row["urgency"]), "•")
-        status_icon = "🆕" if row["status"] == "Open" else "🔄"
-        groups[str(row["status"])].append(
+        status = str(row["status"])
+        status_icon = status_icons.get(status, "•")
+        suffix = " · awaiting confirm" if status == "Fixed" else ""
+        groups[status].append(
             f"{status_icon} #{row['number']} {row['title']} · "
-            f"{urgency_icon} {row['urgency']}{owner}{age}\n{link}"
+            f"{urgency_icon} {row['urgency']}{owner}{age}{suffix}\n{link}"
         )
 
     lines = [
@@ -81,7 +101,10 @@ def build_dashboard(
         f"🔄 In Progress ({len(groups['In Progress'])})",
         *(groups["In Progress"] or ["• None"]),
         "",
-        f"✅ Fixed yesterday: {fixed_count}",
+        f"🛠️ Awaiting confirmation ({len(groups['Fixed'])})",
+        *(groups["Fixed"] or ["• None"]),
+        "",
+        f"✅ Closed after fix yesterday: {fixed_count}",
     ]
     return "\n".join(lines)
 

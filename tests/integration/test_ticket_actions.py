@@ -137,3 +137,26 @@ def test_closed_ticket_cannot_be_assigned(
 
     with pytest.raises(ValueError, match="active"):
         service.assign_to_me(number, 20)
+
+
+def test_reject_and_reopen_clear_fixed_at(
+    workflow: tuple[Repository, TicketWorkflow, int],
+) -> None:
+    """Reopened work must not keep counting as fixed yesterday."""
+    repository, service, number = workflow
+    service.assign_to_me(number, 20)
+    service.change_status(number, 20, "start")
+    service.change_status(number, 20, "fix")
+    fixed_at = repository.connection.execute(
+        "SELECT fixed_at FROM tickets WHERE number = ?", (number,)
+    ).fetchone()[0]
+    assert fixed_at is not None
+
+    service.confirm_fix(number, 10, fixed=False)
+    row = repository.connection.execute(
+        "SELECT status, fixed_at, closed_at FROM tickets WHERE number = ?",
+        (number,),
+    ).fetchone()
+    assert row["status"] == "Open"
+    assert row["fixed_at"] is None
+    assert row["closed_at"] is None

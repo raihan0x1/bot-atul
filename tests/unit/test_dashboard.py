@@ -54,9 +54,56 @@ def test_dashboard_lists_only_actionable_tickets() -> None:
     assert "20 July 2026" in text
     assert "🆕 Open (1)" in text
     assert "🔄 In Progress (1)" in text
+    assert "🛠️ Awaiting confirmation (0)" in text
     assert "#1 Agent fails · 🔺 High" in text
     assert "Andi Agent (@andi)" in text
     assert "https://t.me/c/1/24/101" in text
+    assert "Closed after fix yesterday: 0" in text
+
+
+def test_dashboard_keeps_unconfirmed_fixed_as_needing_attention() -> None:
+    """Fixed without confirm must not look done on the morning board.
+
+    Regression: Fixed tickets were dropped from the open list and only counted
+    under "Fixed yesterday", so work awaiting Yes/No looked finished overnight.
+    """
+    connection = sqlite3.connect(":memory:")
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA foreign_keys = ON")
+    migrate(connection)
+    repository = Repository(connection)
+    repository.upsert_user(10, "agent")
+    repository.upsert_user(20, "agent")
+    ticket = repository.create_ticket(
+        reporter_id=10,
+        service_name="Technical",
+        urgency="High",
+        title="Login fails",
+        description="Details",
+    )
+    repository.assign_ticket(ticket.number, 20, 20)
+    repository.update_status(ticket.number, "Open", "In Progress", 20)
+    repository.update_status(ticket.number, "In Progress", "Fixed", 20)
+    # Backdate fixed_at to "yesterday" relative to the dashboard run.
+    connection.execute(
+        "UPDATE tickets SET fixed_at = '2026-07-19 10:00:00' WHERE number = ?",
+        (ticket.number,),
+    )
+    connection.commit()
+
+    text = build_dashboard(
+        repository,
+        datetime(2026, 7, 20, 9, tzinfo=ZoneInfo("Asia/Jakarta")),
+        -1001,
+        24,
+    )
+
+    assert "1 need attention" in text
+    assert "🛠️ Awaiting confirmation (1)" in text
+    assert "#1 Login fails" in text
+    assert "awaiting confirm" in text
+    # Not fully closed — must not inflate the done-yesterday counter.
+    assert "Closed after fix yesterday: 0" in text
 
 
 def test_next_run_skips_weekend() -> None:

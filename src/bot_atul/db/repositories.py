@@ -477,13 +477,27 @@ class Repository:
             cursor = self.connection.execute(
                 """
                 UPDATE tickets SET status = ?, updated_at = CURRENT_TIMESTAMP,
-                    fixed_at = CASE WHEN ? = 'Fixed'
-                        THEN CURRENT_TIMESTAMP ELSE fixed_at END,
-                    closed_at = CASE WHEN ? = 'Closed'
-                        THEN CURRENT_TIMESTAMP ELSE closed_at END
+                    fixed_at = CASE
+                        WHEN ? = 'Fixed' THEN CURRENT_TIMESTAMP
+                        WHEN ? = 'Open' THEN NULL
+                        ELSE fixed_at
+                    END,
+                    closed_at = CASE
+                        WHEN ? = 'Closed' THEN CURRENT_TIMESTAMP
+                        WHEN ? = 'Open' THEN NULL
+                        ELSE closed_at
+                    END
                 WHERE number = ? AND status = ?
                 """,
-                (new_status, new_status, new_status, number, expected_status),
+                (
+                    new_status,
+                    new_status,
+                    new_status,
+                    new_status,
+                    new_status,
+                    number,
+                    expected_status,
+                ),
             )
             if cursor.rowcount != 1:
                 raise ValueError("Ticket status changed; refresh and retry.")
@@ -519,12 +533,17 @@ class Repository:
         return [Ticket(**dict(row)) for row in rows]
 
     def actionable_tickets(self) -> list[Ticket]:
+        """Tickets that still need attention (not fully closed).
+
+        ``Fixed`` stays actionable until the reporter confirms or an admin
+        closes it — otherwise morning digests treat unconfirmed work as done.
+        """
         rows = self.connection.execute(
             """
             SELECT number, reporter_id, service_name, urgency, title, description,
                    status, topic_id, card_message_id, assignee_id
             FROM tickets
-            WHERE status IN ('Open', 'In Progress')
+            WHERE status IN ('Open', 'In Progress', 'Fixed')
             ORDER BY number
             """
         ).fetchall()

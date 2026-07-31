@@ -156,3 +156,41 @@ def test_quiet_checkin_copy() -> None:
     text = build_quiet_checkin(person)
     assert "Hi Andi" in text
     assert "😔" in text
+
+
+def test_fixed_awaiting_confirm_still_triggers_work_reminder() -> None:
+    """Unconfirmed Fixed tickets must not produce a quiet 'all clear' DM."""
+    connection = sqlite3.connect(":memory:")
+    connection.row_factory = sqlite3.Row
+    migrate(connection)
+    repository = Repository(connection)
+    repository.upsert_user(10, "agent")
+    repository.remember_user(10, "raihanhd", "Raihan HD")
+    repository.upsert_user(20, "agent")
+    repository.remember_user(20, "andi", "Andi Agent")
+    repository.create_ticket(
+        reporter_id=10,
+        service_name="Technical",
+        urgency="High",
+        title="Login fails",
+        description="Details",
+    )
+    repository.assign_ticket(1, 20, 20)
+    repository.update_status(1, "Open", "In Progress", 20)
+    repository.update_status(1, "In Progress", "Fixed", 20)
+
+    people = list_person_reminders(repository)
+    by_id = {person.user_id: person for person in people}
+    assert not by_id[20].is_quiet
+    assert not by_id[10].is_quiet  # reporter must confirm
+    assert by_id[20].tickets[0].status == "Fixed"
+    assert by_id[10].tickets[0].status == "Fixed"
+
+    text = build_personal_reminder(by_id[10])
+    assert "awaiting confirm" in text
+    assert "#1 · Login fails" in text
+
+    team = build_reminder(repository)
+    assert team is not None
+    assert "awaiting confirm" in team
+    assert "1 still open" in team
