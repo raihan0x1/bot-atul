@@ -12,7 +12,7 @@ use crate::config::{Config, DigestConfig};
 use crate::domain::{Member, RepoRef, TopicTarget, WorkItemKind, WorkItemState};
 use crate::forge::{Forge, ForgeError};
 use crate::render::{
-    has_issue_route_label, render_cockpit_home, render_created_reply,
+    has_issue_route_label, render_claim_kickoff_dm, render_cockpit_home, render_created_reply,
     render_digest_preview_keyboard, render_draft_submitted, render_lead_digest, render_living_card,
     render_new_usage, render_repo_picker, render_title_prompt,
 };
@@ -833,6 +833,32 @@ impl Engine {
                 self.telegram
                     .answer_callback_query(&cb.id, Some(&toast), false, &self.shutdown)
                     .await?;
+
+                if !already_assigned {
+                    let item = self
+                        .state
+                        .get_work_item(repo_alias, number)
+                        .await
+                        .ok()
+                        .flatten()
+                        .or(existing_item);
+                    if let Some(item) = item {
+                        let (dm_html, dm_kb) = render_claim_kickoff_dm(&item, !was_unassigned);
+                        if let Err(err) = self
+                            .telegram
+                            .send_message(cb.from.id, None, &dm_html, Some(&dm_kb), &self.shutdown)
+                            .await
+                        {
+                            warn!(
+                                telegram_id = cb.from.id,
+                                repo = %repo.alias,
+                                number,
+                                error = %err,
+                                "failed to send claim kickoff DM (user may not have started bot)"
+                            );
+                        }
+                    }
+                }
             }
             Err(err) => {
                 error!(repo = %repo.alias, number, error = %err, "claim_issue failed");

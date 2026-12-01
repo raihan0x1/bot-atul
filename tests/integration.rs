@@ -690,6 +690,13 @@ async fn engine_end_to_end_living_cards_pr_merge_claim_new_and_digest() {
             .iter()
             .any(|r| r.target.ends_with("/answerCallbackQuery") && r.body.contains("Claimed #1"))
     );
+    assert!(tg_reqs.iter().any(|r| {
+        r.target.ends_with("/sendMessage")
+            && r.body.contains("\"chat_id\":222")
+            && r.body.contains("Claimed")
+            && r.body.contains("git checkout -b")
+            && r.body.contains("Closes #1")
+    }));
 
     // 5b. Join callback from @alice appends assignee and answers Joined; repeat click answers Already on.
     engine
@@ -727,6 +734,12 @@ async fn engine_end_to_end_living_cards_pr_merge_claim_new_and_digest() {
             .iter()
             .any(|r| r.target.ends_with("/answerCallbackQuery") && r.body.contains("Joined #1"))
     );
+    assert!(tg_reqs.iter().any(|r| {
+        r.target.ends_with("/sendMessage")
+            && r.body.contains("\"chat_id\":111")
+            && r.body.contains("Joined")
+            && r.body.contains("Closes #1")
+    }));
 
     engine
         .handle_telegram_update(Update {
@@ -758,6 +771,7 @@ async fn engine_end_to_end_living_cards_pr_merge_claim_new_and_digest() {
             .iter()
             .any(|r| r.target.ends_with("/answerCallbackQuery") && r.body.contains("Already on #1"))
     );
+    assert!(!tg_reqs.iter().any(|r| r.target.ends_with("/sendMessage")));
 
     // 6a. `/new` command from non-lead @bob -> rejected without creating Forge issue.
     engine

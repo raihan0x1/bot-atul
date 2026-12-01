@@ -468,6 +468,113 @@ pub fn render_created_reply(
 }
 
 #[must_use]
+pub fn suggested_branch_name(item: &WorkItem) -> String {
+    let prefix = branch_prefix_for_labels(&item.labels);
+    let subject = item
+        .title
+        .split_once(':')
+        .and_then(|(left, right)| {
+            let left = left.trim();
+            let valid_cc = !left.is_empty()
+                && left.len() <= 32
+                && left.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'(' | b')' | b'-' | b'_' | b'/')
+                });
+            (valid_cc && !right.starts_with("//")).then_some(right.trim())
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or(item.title.as_str());
+
+    const MAX_SLUG_LEN: usize = 36;
+    let mut slug = String::new();
+    let mut word = String::new();
+    for ch in subject.chars().chain(std::iter::once(' ')) {
+        if ch.is_ascii_alphanumeric() {
+            word.push(ch.to_ascii_lowercase());
+        } else if !word.is_empty() {
+            let sep = usize::from(!slug.is_empty());
+            if slug.len() + sep + word.len() <= MAX_SLUG_LEN {
+                if !slug.is_empty() {
+                    slug.push('-');
+                }
+                slug.push_str(&word);
+            } else if slug.is_empty() {
+                let clipped: String = word.chars().take(MAX_SLUG_LEN).collect();
+                slug.push_str(&clipped);
+                break;
+            } else {
+                break;
+            }
+            word.clear();
+        }
+    }
+
+    if slug.is_empty() {
+        format!("{prefix}/issue-{}", item.number)
+    } else {
+        format!("{prefix}/{}-{slug}", item.number)
+    }
+}
+
+#[must_use]
+pub fn render_claim_kickoff_dm(item: &WorkItem, joined: bool) -> (String, InlineKeyboardMarkup) {
+    let badge = if joined {
+        "🤝 <b>Joined</b>"
+    } else {
+        "🔵 <b>Claimed</b>"
+    };
+    let repo_name = escape_html(item.repo_display_name());
+    let title = escape_html(&truncate_chars(&item.title, 200));
+    let url = escape_html(&item.html_url);
+    let branch = suggested_branch_name(item);
+    let escaped_branch = escape_html(&branch);
+
+    let html = format!(
+        "{badge} — <code>{repo_name}</code> #{}\n\
+         <b><a href=\"{url}\">{title}</a></b>\n\n\
+         <blockquote>• <b>Branch</b> <code>{escaped_branch}</code>\n\
+         • <b>PR</b> Include <code>Closes #{}</code> in your PR title or description so status updates automatically.</blockquote>",
+        item.number, item.number,
+    );
+
+    let kb = InlineKeyboardMarkup {
+        inline_keyboard: vec![
+            vec![
+                InlineKeyboardButton::copy_text(
+                    "📋 Copy git checkout -b".to_owned(),
+                    format!("git checkout -b {branch}"),
+                    Some("primary"),
+                ),
+                InlineKeyboardButton::copy_text(
+                    format!("📋 Copy Closes #{}", item.number),
+                    format!("Closes #{}", item.number),
+                    None,
+                ),
+            ],
+            vec![InlineKeyboardButton::url(
+                format!("Open #{}", item.number),
+                item.html_url.clone(),
+            )],
+        ],
+    };
+
+    (html, kb)
+}
+
+fn branch_prefix_for_labels(labels: &[String]) -> &'static str {
+    for label in labels {
+        match label.to_ascii_lowercase().as_str() {
+            "bug" | "fix" => return "fix",
+            "perf" | "optimasi" | "optimization" => return "perf",
+            "chore" | "docs" | "infra" | "maintenance" => return "chore",
+            "feature" | "feat" | "spec" => return "feat",
+            _ => {}
+        }
+    }
+    "task"
+}
+
+#[must_use]
 pub fn canonical_route_labels(routes: &[TopicRoute]) -> Vec<String> {
     let mut labels = Vec::new();
     for route in routes {
@@ -1522,5 +1629,99 @@ mod tests {
             heading_preview.matches("<b>").count(),
             heading_preview.matches("</b>").count()
         );
+    }
+
+    #[test]
+    fn suggested_branch_name_maps_labels_strips_cc_and_caps_at_word_boundary() {
+        let mut item = WorkItem {
+            repo_alias: "intel".to_owned(),
+            repo_full_name: "org/Socialens-Services".to_owned(),
+            number: 84,
+            kind: WorkItemKind::Issue,
+            state: WorkItemState::Open,
+            title: "feat(campaign): add campaign ideas, drafts, visual planning, and orchestration"
+                .to_owned(),
+            body: String::new(),
+            html_url: "https://git.example.com/org/Socialens-Services/issues/84".to_owned(),
+            author: "lead-dev".to_owned(),
+            assignees: vec![],
+            labels: vec!["feature".to_owned()],
+            draft: false,
+            created_at_unix: 1_764_547_200,
+            updated_at_unix: 1_764_547_200,
+            updated_at_raw: "2026-12-01T00:00:00Z".to_owned(),
+        };
+        assert_eq!(
+            suggested_branch_name(&item),
+            "feat/84-add-campaign-ideas-drafts-visual"
+        );
+
+        item.number = 11;
+        item.labels = vec!["perf".to_owned()];
+        item.title =
+            "perf(imager): parallelize remote backend, return presigned S3 URLs".to_owned();
+        assert_eq!(
+            suggested_branch_name(&item),
+            "perf/11-parallelize-remote-backend-return"
+        );
+
+        item.labels = vec!["bug".to_owned()];
+        item.title = "Fix: timeout on worker".to_owned();
+        assert_eq!(suggested_branch_name(&item), "fix/11-timeout-on-worker");
+
+        item.labels = vec!["chore".to_owned()];
+        item.title = "日本語タイトル 🚀".to_owned();
+        assert_eq!(suggested_branch_name(&item), "chore/issue-11");
+
+        item.labels = vec![];
+        item.title = "https://example.com/docs".to_owned();
+        assert_eq!(
+            suggested_branch_name(&item),
+            "task/11-https-example-com-docs"
+        );
+    }
+
+    #[test]
+    fn render_claim_kickoff_dm_builds_copy_buttons_and_states() {
+        let item = WorkItem {
+            repo_alias: "intel".to_owned(),
+            repo_full_name: "org/Socialens-Services".to_owned(),
+            number: 84,
+            kind: WorkItemKind::Issue,
+            state: WorkItemState::Open,
+            title: "feat(campaign): add campaign ideas & drafts".to_owned(),
+            body: String::new(),
+            html_url: "https://git.example.com/org/Socialens-Services/issues/84".to_owned(),
+            author: "lead-dev".to_owned(),
+            assignees: vec!["alice-dev".to_owned()],
+            labels: vec!["feature".to_owned()],
+            draft: false,
+            created_at_unix: 1_764_547_200,
+            updated_at_unix: 1_764_547_200,
+            updated_at_raw: "2026-12-01T00:00:00Z".to_owned(),
+        };
+
+        let (claimed_html, claimed_kb) = render_claim_kickoff_dm(&item, false);
+        assert!(claimed_html.contains("🔵 <b>Claimed</b> — <code>Socialens-Services</code> #84"));
+        assert!(claimed_html.contains("feat(campaign): add campaign ideas &amp; drafts"));
+        assert!(claimed_html.contains("<code>feat/84-add-campaign-ideas-drafts</code>"));
+        assert!(claimed_html.contains("<code>Closes #84</code>"));
+
+        assert_eq!(claimed_kb.inline_keyboard.len(), 2);
+        let copy_branch_btn = &claimed_kb.inline_keyboard[0][0];
+        assert_eq!(copy_branch_btn.style.as_deref(), Some("primary"));
+        assert_eq!(
+            copy_branch_btn.copy_text.as_ref().unwrap().text,
+            "git checkout -b feat/84-add-campaign-ideas-drafts"
+        );
+        let copy_closes_btn = &claimed_kb.inline_keyboard[0][1];
+        assert_eq!(
+            copy_closes_btn.copy_text.as_ref().unwrap().text,
+            "Closes #84"
+        );
+        assert_eq!(claimed_kb.inline_keyboard[1][0].text, "Open #84");
+
+        let (joined_html, _) = render_claim_kickoff_dm(&item, true);
+        assert!(joined_html.contains("🤝 <b>Joined</b> — <code>Socialens-Services</code> #84"));
     }
 }
