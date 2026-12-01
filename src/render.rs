@@ -348,12 +348,17 @@ pub fn render_repo_picker(
         .filter_map(|repo| {
             let data = format!("n:r:{}:{label}", repo.alias);
             (data.len() <= MAX_CALLBACK_DATA_BYTES)
-                .then(|| InlineKeyboardButton::callback(repo.alias.clone(), data))
+                .then(|| InlineKeyboardButton::callback(repo.name.clone(), data))
         })
         .collect();
 
+    let cols = if repo_buttons.iter().any(|b| b.text.chars().count() > 14) {
+        1
+    } else {
+        2
+    };
     let mut rows: Vec<Vec<InlineKeyboardButton>> = repo_buttons
-        .chunks(2)
+        .chunks(cols)
         .map(<[InlineKeyboardButton]>::to_vec)
         .collect();
     rows.push(vec![InlineKeyboardButton::callback(
@@ -1001,12 +1006,36 @@ mod tests {
         assert!(spec_html.contains("New Spec</b>"));
         assert!(spec_html.contains("Step 1 of 2"));
         assert_eq!(spec_kb.inline_keyboard[0].len(), 2);
+        assert_eq!(spec_kb.inline_keyboard[0][0].text, "intelligence");
         assert_eq!(
             spec_kb.inline_keyboard[0][0].callback_data.as_deref(),
             Some("n:r:intel:spec")
         );
+        assert_eq!(spec_kb.inline_keyboard[0][1].text, "agents");
         assert_eq!(
             spec_kb.inline_keyboard[1][0].callback_data.as_deref(),
+            Some("s:home")
+        );
+
+        let long_repos = vec![
+            RepoRef {
+                alias: "api".to_owned(),
+                owner: "org".to_owned(),
+                name: "very-long-service-name".to_owned(),
+            },
+            RepoRef {
+                alias: "ml".to_owned(),
+                owner: "org".to_owned(),
+                name: "ml-service".to_owned(),
+            },
+        ];
+        let (_, long_kb) = render_repo_picker("spec", &long_repos, &routes);
+        assert_eq!(long_kb.inline_keyboard[0].len(), 1);
+        assert_eq!(long_kb.inline_keyboard[0][0].text, "very-long-service-name");
+        assert_eq!(long_kb.inline_keyboard[1].len(), 1);
+        assert_eq!(long_kb.inline_keyboard[1][0].text, "ml-service");
+        assert_eq!(
+            long_kb.inline_keyboard[2][0].callback_data.as_deref(),
             Some("s:home")
         );
 
