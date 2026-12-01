@@ -589,6 +589,10 @@ async fn engine_end_to_end_living_cards_pr_merge_claim_new_and_digest() {
     assert_eq!(tg_reqs.len(), 1);
     let send_body: Value = serde_json::from_str(&tg_reqs[0].body).unwrap();
     assert_eq!(send_body["message_thread_id"], json!(10));
+    assert_eq!(
+        send_body["reply_markup"]["inline_keyboard"][0][1]["style"],
+        json!("primary")
+    );
     let card_text = send_body["text"].as_str().unwrap();
     assert!(card_text.contains("#1"));
     assert!(card_text.contains("PR #3"));
@@ -751,7 +755,7 @@ async fn engine_end_to_end_living_cards_pr_merge_claim_new_and_digest() {
     assert!(
         tg_reqs
             .iter()
-            .any(|r| r.target.ends_with("/sendMessage") && r.body.contains("Created"))
+            .any(|r| r.target.ends_with("/sendMessage") && r.body.contains("Issue Created"))
     );
 
     // 7. Lead Digest once per day (second call same date is idempotent no-op).
@@ -780,7 +784,7 @@ async fn engine_end_to_end_living_cards_pr_merge_claim_new_and_digest() {
     assert!(digest_html.contains("Stale"));
     assert!(digest_html.contains("PR Waiting Review"));
 
-    // 8. `/start` in DM replies with role & repos for mapped lead and Telegram ID for unmapped user.
+    // 8. `/start`, DM `Refresh` & `Digest Preview`, and unmapped `/help`.
     engine
         .handle_telegram_update(Update {
             update_id: 5,
@@ -825,10 +829,115 @@ async fn engine_end_to_end_living_cards_pr_merge_claim_new_and_digest() {
         .unwrap();
     let tg_reqs = tg_server.take_requests();
     assert_eq!(tg_reqs.len(), 2);
-    assert!(
-        tg_reqs[0].body.contains("Role:")
-            && tg_reqs[0].body.contains("Lead")
-            && tg_reqs[0].body.contains("intel")
+    let start_body: Value = serde_json::from_str(&tg_reqs[0].body).unwrap();
+    assert!(start_body["text"].as_str().unwrap().contains("Live Queue"));
+    assert!(start_body["text"].as_str().unwrap().contains("intel"));
+    assert_eq!(
+        start_body["reply_markup"]["inline_keyboard"][0][0]["copy_text"]["text"],
+        json!("/new intel spec ")
     );
-    assert!(tg_reqs[1].body.contains("999"));
+    assert_eq!(
+        start_body["reply_markup"]["inline_keyboard"][1][0]["callback_data"],
+        json!("d:preview")
+    );
+    assert_eq!(
+        start_body["reply_markup"]["inline_keyboard"][1][1]["callback_data"],
+        json!("s:refresh")
+    );
+    let unmapped_body: Value = serde_json::from_str(&tg_reqs[1].body).unwrap();
+    assert!(unmapped_body["text"].as_str().unwrap().contains("999"));
+    assert_eq!(
+        unmapped_body["reply_markup"]["inline_keyboard"][0][0]["copy_text"]["text"],
+        json!("999")
+    );
+
+    // Refresh in DM edits in-place; Digest Preview allowed for lead and rejected for member.
+    engine
+        .handle_telegram_update(Update {
+            update_id: 7,
+            message: None,
+            callback_query: Some(CallbackQuery {
+                id: "cb_refresh".to_owned(),
+                from: TelegramUser {
+                    id: 111,
+                    username: Some("alice".to_owned()),
+                    first_name: "Alice".to_owned(),
+                },
+                message: Some(CallbackMessage {
+                    chat: Chat {
+                        id: 111,
+                        kind: "private".to_owned(),
+                    },
+                    message_id: 102,
+                    date: 1_700_000_000,
+                }),
+                data: Some("s:refresh".to_owned()),
+            }),
+        })
+        .await
+        .unwrap();
+    engine
+        .handle_telegram_update(Update {
+            update_id: 8,
+            message: None,
+            callback_query: Some(CallbackQuery {
+                id: "cb_prev_deny".to_owned(),
+                from: TelegramUser {
+                    id: 222,
+                    username: Some("bob".to_owned()),
+                    first_name: "Bob".to_owned(),
+                },
+                message: Some(CallbackMessage {
+                    chat: Chat {
+                        id: 222,
+                        kind: "private".to_owned(),
+                    },
+                    message_id: 103,
+                    date: 1_700_000_000,
+                }),
+                data: Some("d:preview".to_owned()),
+            }),
+        })
+        .await
+        .unwrap();
+    engine
+        .handle_telegram_update(Update {
+            update_id: 9,
+            message: None,
+            callback_query: Some(CallbackQuery {
+                id: "cb_prev_ok".to_owned(),
+                from: TelegramUser {
+                    id: 111,
+                    username: Some("alice".to_owned()),
+                    first_name: "Alice".to_owned(),
+                },
+                message: Some(CallbackMessage {
+                    chat: Chat {
+                        id: 111,
+                        kind: "private".to_owned(),
+                    },
+                    message_id: 102,
+                    date: 1_700_000_000,
+                }),
+                data: Some("d:preview".to_owned()),
+            }),
+        })
+        .await
+        .unwrap();
+    let tg_reqs = tg_server.take_requests();
+    assert!(
+        tg_reqs
+            .iter()
+            .any(|r| r.target.ends_with("/editMessageText") && r.body.contains("Live Queue"))
+    );
+    assert!(
+        tg_reqs
+            .iter()
+            .any(|r| r.target.ends_with("/answerCallbackQuery") && r.body.contains("Only leads"))
+    );
+    assert!(
+        tg_reqs
+            .iter()
+            .any(|r| r.target.ends_with("/sendMessage") && r.body.contains("Lead Digest"))
+    );
 }

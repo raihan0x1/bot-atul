@@ -32,12 +32,21 @@ pub struct InlineKeyboardMarkup {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CopyTextButton {
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct InlineKeyboardButton {
     pub text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub callback_data: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub copy_text: Option<CopyTextButton>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub style: Option<String>,
 }
 
 impl InlineKeyboardButton {
@@ -47,6 +56,8 @@ impl InlineKeyboardButton {
             text,
             url: Some(url),
             callback_data: None,
+            copy_text: None,
+            style: None,
         }
     }
 
@@ -56,6 +67,30 @@ impl InlineKeyboardButton {
             text,
             url: None,
             callback_data: Some(callback_data),
+            copy_text: None,
+            style: None,
+        }
+    }
+
+    #[must_use]
+    pub fn callback_primary(text: String, callback_data: String) -> Self {
+        Self {
+            text,
+            url: None,
+            callback_data: Some(callback_data),
+            copy_text: None,
+            style: Some("primary".to_owned()),
+        }
+    }
+
+    #[must_use]
+    pub fn copy_text(text: String, copy_value: String, style: Option<&str>) -> Self {
+        Self {
+            text,
+            url: None,
+            callback_data: None,
+            copy_text: Some(CopyTextButton { text: copy_value }),
+            style: style.map(str::to_owned),
         }
     }
 }

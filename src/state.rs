@@ -6,7 +6,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use thiserror::Error;
 
 use crate::domain::{
-    DigestItem, DigestSummary, LinkedPr, TopicTarget, WorkItem, WorkItemKind, WorkItemState,
+    CockpitStats, DigestItem, DigestSummary, LinkedPr, TopicTarget, WorkItem, WorkItemKind,
+    WorkItemState,
 };
 
 #[derive(Debug, Error)]
@@ -454,6 +455,63 @@ impl StateStore {
                 stale,
                 prs_waiting_review,
             })
+        })
+        .await
+    }
+
+    pub async fn query_cockpit_stats(
+        &self,
+        forge_login: &str,
+        now_unix: i64,
+        stale_days: u32,
+    ) -> Result<CockpitStats, StateError> {
+        let login_lower = forge_login.to_ascii_lowercase();
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT kind, assignees_json, updated_at_unix
+                 FROM work_items
+                 WHERE state = 'open'",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })?;
+
+            let stale_cutoff = now_unix - i64::from(stale_days) * 86_400;
+            let mut stats = CockpitStats::default();
+
+            for row in rows {
+                let (kind_str, assignees_json, updated_at_unix) = row?;
+                let kind = WorkItemKind::parse(&kind_str).map_err(StateError::CorruptData)?;
+                let assignees: Vec<String> = serde_json::from_str(&assignees_json)?;
+
+                match kind {
+                    WorkItemKind::Issue => {
+                        stats.open_issues += 1;
+                        if assignees.is_empty() {
+                            stats.unassigned_issues += 1;
+                        }
+                    }
+                    WorkItemKind::PullRequest => {
+                        stats.open_prs += 1;
+                    }
+                }
+                if updated_at_unix <= stale_cutoff {
+                    stats.stale_items += 1;
+                }
+                if !login_lower.is_empty()
+                    && assignees
+                        .iter()
+                        .any(|a| a.to_ascii_lowercase() == login_lower)
+                {
+                    stats.assigned_to_me += 1;
+                }
+            }
+
+            Ok(stats)
         })
         .await
     }

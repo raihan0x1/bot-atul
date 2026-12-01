@@ -11,7 +11,10 @@ use tracing::{error, info, warn};
 use crate::config::{Config, DigestConfig};
 use crate::domain::{RepoRef, TopicTarget, WorkItemKind, WorkItemState};
 use crate::forge::{Forge, ForgeError};
-use crate::render::{render_lead_digest, render_living_card};
+use crate::render::{
+    render_cockpit_home, render_created_reply, render_lead_digest, render_living_card,
+    render_new_usage,
+};
 use crate::routing::{extract_linked_issue_numbers, resolve_topic_route};
 use crate::state::{LivingCardRecord, StateError, StateStore};
 use crate::telegram::{TelegramClient, TelegramError, Update};
@@ -226,9 +229,10 @@ impl Engine {
 
         let args = match parsed {
             Ok(args) => args,
-            Err(usage) => {
+            Err(_) => {
+                let usage_html = render_new_usage(&self.config.repos, &self.config.routes);
                 self.telegram
-                    .send_message(msg.chat.id, reply_topic, usage, None, &self.shutdown)
+                    .send_message(msg.chat.id, reply_topic, &usage_html, None, &self.shutdown)
                     .await?;
                 return Ok(());
             }
@@ -314,15 +318,16 @@ impl Engine {
                 if let Err(err) = self.sync_card_for_number(&repo.alias, created.number).await {
                     warn!(error = %err, "issue created on Forge, failed to sync Living Card immediately");
                 }
-                let reply = format!(
-                    "Created <code>[{}]</code> <a href=\"{}\">#{}</a> — {}",
-                    crate::render::escape_html(&repo.alias),
-                    crate::render::escape_html(&created.html_url),
-                    created.number,
-                    crate::render::escape_html(&created.title),
-                );
+                let (reply_html, reply_kb) =
+                    render_created_reply(&repo.alias, &created, &args.label);
                 self.telegram
-                    .send_message(msg.chat.id, reply_topic, &reply, None, &self.shutdown)
+                    .send_message(
+                        msg.chat.id,
+                        reply_topic,
+                        &reply_html,
+                        Some(&reply_kb),
+                        &self.shutdown,
+                    )
                     .await?;
             }
             Err(ForgeError::LabelNotFound { label, repo: name }) => {
@@ -352,6 +357,30 @@ impl Engine {
         Ok(())
     }
 
+    async fn build_cockpit_home(
+        &self,
+        telegram_id: i64,
+    ) -> Result<(String, crate::telegram::InlineKeyboardMarkup), EngineError> {
+        let member = self.config.members.by_telegram_id(telegram_id);
+        let forge_login = member.map_or("", |m| m.forge_login.as_str());
+        let stats = self
+            .state
+            .query_cockpit_stats(
+                forge_login,
+                Timestamp::now().as_second(),
+                self.config.digest.stale_days,
+            )
+            .await?;
+        Ok(render_cockpit_home(
+            member,
+            telegram_id,
+            &self.config.repos,
+            &self.config.routes,
+            &stats,
+            self.config.digest.stale_days,
+        ))
+    }
+
     async fn handle_start_or_help(
         &self,
         msg: &crate::telegram::Message,
@@ -360,55 +389,87 @@ impl Engine {
         let Some(sender) = msg.from.as_ref() else {
             return Ok(());
         };
-        let html = match self.config.members.by_telegram_id(sender.id) {
-            Some(member) => {
-                let repos = self
-                    .config
-                    .repos
-                    .iter()
-                    .map(|r| format!("<code>{}</code>", crate::render::escape_html(&r.alias)))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let login = crate::render::escape_html(&member.forge_login);
-                if member.role.is_lead() {
-                    format!(
-                        "🤖 <b>bot-atul — Telegram Forum Cockpit</b>\n\
-                         <b>Role:</b> Lead (<code>{login}</code>)\n\
-                         <b>Repos:</b> {repos}\n\n\
-                         • Create issue: <code>/new &lt;repo&gt; &lt;label&gt; &lt;title&gt;</code>\n\
-                         <i>(Add description on a second line if needed.)</i>\n\
-                         • Claim tasks directly via <b>🙋 Claim</b> on cards in the group."
-                    )
-                } else {
-                    format!(
-                        "🤖 <b>bot-atul — Telegram Forum Cockpit</b>\n\
-                         <b>Role:</b> Member (<code>{login}</code>)\n\
-                         <b>Repos:</b> {repos}\n\n\
-                         • Issues and PRs appear as Living Cards in group topics.\n\
-                         • Tap <b>🙋 Claim</b> on an open card to assign yourself on Forge.\n\
-                         • <i>Creating issues via /new is restricted to leads.</i>"
-                    )
-                }
-            }
-            None => format!(
-                "🤖 <b>bot-atul</b>\nYour Telegram ID (<code>{}</code>) is not registered in Member Map yet.",
-                sender.id
-            ),
-        };
+        let (html, kb) = self.build_cockpit_home(sender.id).await?;
         self.telegram
-            .send_message(msg.chat.id, reply_topic, &html, None, &self.shutdown)
+            .send_message(msg.chat.id, reply_topic, &html, Some(&kb), &self.shutdown)
             .await?;
         Ok(())
     }
 
+    async fn handle_dm_callback(
+        &self,
+        cb: &crate::telegram::CallbackQuery,
+        msg: &crate::telegram::CallbackMessage,
+    ) -> Result<(), EngineError> {
+        match cb.data.as_deref() {
+            Some("s:refresh") => {
+                let (html, kb) = self.build_cockpit_home(cb.from.id).await?;
+                self.telegram
+                    .edit_message_text(
+                        msg.chat.id,
+                        msg.message_id,
+                        &html,
+                        Some(&kb),
+                        &self.shutdown,
+                    )
+                    .await?;
+                self.telegram
+                    .answer_callback_query(&cb.id, Some("Refreshed"), false, &self.shutdown)
+                    .await?;
+            }
+            Some("d:preview") => {
+                let is_lead = self
+                    .config
+                    .members
+                    .by_telegram_id(cb.from.id)
+                    .is_some_and(|m| m.role.is_lead());
+                if !is_lead {
+                    self.telegram
+                        .answer_callback_query(
+                            &cb.id,
+                            Some("Only leads can preview digest."),
+                            true,
+                            &self.shutdown,
+                        )
+                        .await?;
+                    return Ok(());
+                }
+                let summary = self
+                    .state
+                    .query_digest_summary(
+                        Timestamp::now().as_second(),
+                        self.config.digest.stale_days,
+                    )
+                    .await?;
+                let html =
+                    render_lead_digest(&summary, &self.config.members, false).unwrap_or_default();
+                self.telegram
+                    .send_message(msg.chat.id, None, &html, None, &self.shutdown)
+                    .await?;
+                self.telegram
+                    .answer_callback_query(&cb.id, Some("Digest sent"), false, &self.shutdown)
+                    .await?;
+            }
+            _ => {
+                self.telegram
+                    .answer_callback_query(&cb.id, None, false, &self.shutdown)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
     async fn handle_callback(&self, cb: crate::telegram::CallbackQuery) -> Result<(), EngineError> {
-        if let Some(msg) = &cb.message
-            && msg.chat.id != self.config.telegram.group_id
-        {
-            self.telegram
-                .answer_callback_query(&cb.id, None, false, &self.shutdown)
-                .await?;
-            return Ok(());
+        if let Some(msg) = &cb.message {
+            if msg.chat.kind == "private" {
+                return self.handle_dm_callback(&cb, msg).await;
+            }
+            if msg.chat.id != self.config.telegram.group_id {
+                self.telegram
+                    .answer_callback_query(&cb.id, None, false, &self.shutdown)
+                    .await?;
+                return Ok(());
+            }
         }
 
         let Some(data) = cb.data.as_deref() else {

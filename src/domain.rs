@@ -259,3 +259,12 @@ pub struct DigestSummary {
     pub stale: Vec<DigestItem>,
     pub prs_waiting_review: Vec<DigestItem>,
 }
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CockpitStats {
+    pub open_issues: usize,
+    pub unassigned_issues: usize,
+    pub open_prs: usize,
+    pub stale_items: usize,
+    pub assigned_to_me: usize,
+}
