@@ -115,11 +115,10 @@ impl Engine {
 
             let number = item.number;
             let kind = item.kind;
-            let body = item.body.clone();
             self.state.upsert_work_item(&item).await?;
 
             if kind == WorkItemKind::PullRequest {
-                let linked_issues = extract_linked_issue_numbers(&body);
+                let linked_issues = pr_linked_issue_numbers(&item.title, &item.body);
                 let affected = self
                     .state
                     .replace_pr_links(&repo.alias, number, &linked_issues)
@@ -192,7 +191,7 @@ impl Engine {
             return Ok(());
         }
         if item.kind == WorkItemKind::PullRequest
-            && !extract_linked_issue_numbers(&item.body).is_empty()
+            && !pr_linked_issue_numbers(&item.title, &item.body).is_empty()
         {
             return Ok(());
         }
@@ -1056,6 +1055,16 @@ fn parse_new_command(text: &str) -> Option<Result<NewCommandArgs, &'static str>>
     }))
 }
 
+fn pr_linked_issue_numbers(title: &str, body: &str) -> Vec<u64> {
+    let mut numbers = extract_linked_issue_numbers(title);
+    for num in extract_linked_issue_numbers(body) {
+        if !numbers.contains(&num) {
+            numbers.push(num);
+        }
+    }
+    numbers
+}
+
 fn parse_claim_callback(data: &str) -> Option<(&str, u64)> {
     let rest = data.strip_prefix("c:")?;
     let (repo_alias, num_str) = rest.split_once(':')?;
@@ -1118,5 +1127,17 @@ mod tests {
         assert!(is_cancel_command("/cancel"));
         assert!(is_cancel_command("/cancel@atul_bot"));
         assert!(!is_cancel_command("/start"));
+    }
+
+    #[test]
+    fn extracts_pr_linked_issues_from_title_and_body_without_duplicates() {
+        assert_eq!(
+            pr_linked_issue_numbers("feat: add cache (Closes #85)", ""),
+            vec![85]
+        );
+        assert_eq!(
+            pr_linked_issue_numbers("fix: timeout (Fixes #12)", "Closes #12\nPart of #34"),
+            vec![12, 34]
+        );
     }
 }
