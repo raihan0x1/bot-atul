@@ -1,11 +1,8 @@
+/target
 .env
-.mypy_cache/
-.pytest_cache/
-.ruff_cache/
-.venv/
-.vscode/
-__pycache__/
-*.py[cod]
-.superpowers/
-backups/
+config.toml
 data/
+*.db
+*.db-wal
+*.db-shm
+.DS_Store

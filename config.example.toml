@@ -1,0 +1,61 @@
+[forge]
+kind = "gitea"
+base_url = "https://git.example.com"
+poll_interval_secs = 15
+
+[telegram]
+# Supergroup ID (always negative, e.g. -1001234567890)
+group_id = -1001234567890
+# Topic ID for the weekday Lead Digest.
+# Omit this field to post into General; NEVER set 1.
+digest_topic_id = 42
+
+[routing]
+# Optional fallback Topic ID when no [[routes]] entry matches.
+# Omit to skip unmatched items; NEVER set 1.
+# default_topic_id = 42
+
+[digest]
+timezone = "Asia/Jakarta"
+time = "09:00"
+weekdays_only = true
+stale_days = 3
+quiet_when_empty = false
+
+[[repos]]
+alias = "api"
+owner = "example-org"
+name = "api-service"
+
+[[repos]]
+alias = "ml"
+owner = "example-org"
+name = "ml-service"
+
+# Ordered first-match-wins routing rules.
+# Omit topic_id to target General; NEVER set 1.
+[[routes]]
+repos = ["api", "ml"]
+kind = "issue" # "issue" | "pull_request" | "any"
+labels = ["spec"]
+topic_id = 42
+
+[[routes]]
+repos = ["api", "ml"]
+kind = "issue"
+labels = ["optimasi"]
+topic_id = 84
+
+[[routes]]
+kind = "pull_request"
+topic_id = 42
+
+[[members]]
+telegram_id = 123456789
+telegram_username = "alice"
+forge_login = "alice-dev"
+
+[[members]]
+telegram_id = 987654321
+telegram_username = "bob"
+forge_login = "bob-dev"

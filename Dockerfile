@@ -1,16 +1,21 @@
-FROM python:3.12-slim
+FROM rust:1-bookworm AS builder
 
-ENV PYTHONUNBUFFERED=1 \
-    PYTHONDONTWRITEBYTECODE=1
+WORKDIR /build
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+RUN cargo build --release --locked
+
+FROM debian:bookworm-slim
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --uid 1000 --user-group --create-home --home-dir /app --shell /usr/sbin/nologin atul \
+    && mkdir -p /app/data \
+    && chown -R atul:atul /app
 
 WORKDIR /app
+COPY --from=builder /build/target/release/bot-atul /usr/local/bin/bot-atul
 
-RUN pip install --no-cache-dir poetry==2.4.1
-COPY pyproject.toml poetry.lock ./
-RUN poetry config virtualenvs.create false \
-    && poetry install --only main --no-root --no-interaction
-
-COPY src ./src
-RUN poetry install --only-root --no-interaction
-
-CMD ["python", "-m", "bot_atul.app"]
+USER atul
+ENTRYPOINT ["/usr/local/bin/bot-atul"]

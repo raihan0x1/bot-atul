@@ -1,0 +1,21 @@
+[package]
+name = "bot-atul"
+version = "0.1.0"
+edition = "2024"
+description = "Self-hosted Telegram Forum Cockpit bridging Git Forges with living cards and lead digests"
+
+[dependencies]
+jiff = "1"
+reqwest = { version = "0.13", features = ["json", "query"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time", "fs"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["net", "io-util"] }
