@@ -247,6 +247,7 @@ pub struct DigestItem {
     pub kind: WorkItemKind,
     pub title: String,
     pub html_url: String,
+    pub author: String,
     pub assignees: Vec<String>,
     pub updated_at_unix: i64,
 }

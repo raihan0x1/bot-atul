@@ -542,7 +542,14 @@ async fn engine_end_to_end_living_cards_pr_merge_claim_new_and_digest() {
             let claimer = body["assignees"][0].as_str().unwrap().to_owned();
             let mut st = forge_state_srv.lock().unwrap();
             if let Some(item) = st.items.iter_mut().find(|v| v["number"] == 1) {
-                item["assignees"] = json!([{"login": claimer}]);
+                let mut assignees = item["assignees"].as_array().cloned().unwrap_or_default();
+                if !assignees
+                    .iter()
+                    .any(|entry| entry["login"].as_str() == Some(claimer.as_str()))
+                {
+                    assignees.push(json!({"login": claimer}));
+                }
+                item["assignees"] = Value::Array(assignees);
                 item["updated_at"] = json!("2026-12-01T09:06:00Z");
             }
             return (201, json!({}));
@@ -644,7 +651,7 @@ async fn engine_end_to_end_living_cards_pr_merge_claim_new_and_digest() {
     assert!(tg_reqs[0].target.ends_with("/answerCallbackQuery"));
     assert!(tg_reqs[0].body.contains("not in Member Map"));
 
-    // 5. Claim callback from regular member @bob -> assigns on Forge, edits card, answers callback.
+    // 5. Claim callback from regular member @bob -> assigns on Forge, edits card with Join button, answers Claimed.
     engine
         .handle_telegram_update(Update {
             update_id: 2,
@@ -670,15 +677,86 @@ async fn engine_end_to_end_living_cards_pr_merge_claim_new_and_digest() {
         .await
         .unwrap();
     let tg_reqs = tg_server.take_requests();
-    assert!(
-        tg_reqs
-            .iter()
-            .any(|r| r.target.ends_with("/editMessageText") && r.body.contains("@bob"))
-    );
+    let edit_req = tg_reqs
+        .iter()
+        .find(|r| r.target.ends_with("/editMessageText") && r.body.contains("@bob"))
+        .expect("expected card edit with @bob");
+    let edit_body: Value = serde_json::from_str(&edit_req.body).unwrap();
+    let join_btn = &edit_body["reply_markup"]["inline_keyboard"][0][1];
+    assert_eq!(join_btn["text"], json!("🤝 Join"));
+    assert!(join_btn.get("style").is_none());
     assert!(
         tg_reqs
             .iter()
             .any(|r| r.target.ends_with("/answerCallbackQuery") && r.body.contains("Claimed #1"))
+    );
+
+    // 5b. Join callback from @alice appends assignee and answers Joined; repeat click answers Already on.
+    engine
+        .handle_telegram_update(Update {
+            update_id: 20,
+            message: None,
+            callback_query: Some(CallbackQuery {
+                id: "cb_join".to_owned(),
+                from: TelegramUser {
+                    id: 111,
+                    username: Some("alice".to_owned()),
+                    first_name: "Alice".to_owned(),
+                },
+                message: Some(CallbackMessage {
+                    chat: Chat {
+                        id: -100999,
+                        kind: "supergroup".to_owned(),
+                    },
+                    message_id: 101,
+                    date: 1_700_000_000,
+                }),
+                data: Some("c:intel:1".to_owned()),
+            }),
+        })
+        .await
+        .unwrap();
+    let tg_reqs = tg_server.take_requests();
+    assert!(tg_reqs.iter().any(|r| {
+        r.target.ends_with("/editMessageText")
+            && r.body.contains("@bob")
+            && r.body.contains("@alice")
+    }));
+    assert!(
+        tg_reqs
+            .iter()
+            .any(|r| r.target.ends_with("/answerCallbackQuery") && r.body.contains("Joined #1"))
+    );
+
+    engine
+        .handle_telegram_update(Update {
+            update_id: 21,
+            message: None,
+            callback_query: Some(CallbackQuery {
+                id: "cb_repeat".to_owned(),
+                from: TelegramUser {
+                    id: 111,
+                    username: Some("alice".to_owned()),
+                    first_name: "Alice".to_owned(),
+                },
+                message: Some(CallbackMessage {
+                    chat: Chat {
+                        id: -100999,
+                        kind: "supergroup".to_owned(),
+                    },
+                    message_id: 101,
+                    date: 1_700_000_000,
+                }),
+                data: Some("c:intel:1".to_owned()),
+            }),
+        })
+        .await
+        .unwrap();
+    let tg_reqs = tg_server.take_requests();
+    assert!(
+        tg_reqs
+            .iter()
+            .any(|r| r.target.ends_with("/answerCallbackQuery") && r.body.contains("Already on #1"))
     );
 
     // 6a. `/new` command from non-lead @bob -> rejected without creating Forge issue.

@@ -368,6 +368,24 @@ impl StateStore {
         .await
     }
 
+    pub async fn list_living_cards(&self) -> Result<Vec<(String, u64)>, StateError> {
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT repo_alias, number
+                 FROM living_cards
+                 ORDER BY repo_alias ASC, number ASC",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+            let mut cards = Vec::new();
+            for row in rows {
+                let (repo_alias, number) = row?;
+                cards.push((repo_alias, number as u64));
+            }
+            Ok(cards)
+        })
+        .await
+    }
+
     pub async fn get_meta(&self, key: &str) -> Result<Option<String>, StateError> {
         let key = key.to_owned();
         self.with_conn(move |conn| {
@@ -404,7 +422,7 @@ impl StateStore {
     ) -> Result<DigestSummary, StateError> {
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(
-                "SELECT repo_alias, number, kind, title, html_url, assignees_json, updated_at_unix
+                "SELECT repo_alias, number, kind, title, html_url, author, assignees_json, updated_at_unix
                  FROM work_items
                  WHERE state = 'open'
                  ORDER BY updated_at_unix ASC, repo_alias ASC, number ASC",
@@ -418,7 +436,8 @@ impl StateStore {
                     r.get::<_, String>(3)?,
                     r.get::<_, String>(4)?,
                     r.get::<_, String>(5)?,
-                    r.get::<_, i64>(6)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, i64>(7)?,
                 ))
             })?;
 
@@ -434,6 +453,7 @@ impl StateStore {
                     kind_str,
                     title,
                     html_url,
+                    author,
                     assignees_json,
                     updated_at_unix,
                 ) = row?;
@@ -445,6 +465,7 @@ impl StateStore {
                     kind,
                     title,
                     html_url,
+                    author,
                     assignees,
                     updated_at_unix,
                 };
@@ -746,6 +767,10 @@ mod tests {
         assert_eq!(
             store.get_living_card("intel", 2).await.unwrap(),
             Some(topic_card)
+        );
+        assert_eq!(
+            store.list_living_cards().await.unwrap(),
+            vec![("intel".to_owned(), 1), ("intel".to_owned(), 2)]
         );
 
         let issue = sample_issue(1, vec![], 1_000);

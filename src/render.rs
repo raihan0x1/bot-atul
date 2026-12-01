@@ -55,10 +55,16 @@ pub fn render_living_card(
     linked_prs: &[LinkedPr],
     members: &MemberMap,
 ) -> RenderedCard {
-    let status = status_label(item.kind, item.state, item.draft);
+    let status_badge = card_status_badge(item, linked_prs);
     let url = escape_html(&item.html_url);
     let title = escape_html(&truncate_chars(&item.title, 240));
     let repo_alias = escape_html(&item.repo_alias);
+
+    let title_html = if item.state == WorkItemState::Open {
+        format!("<b><a href=\"{url}\">{title}</a></b>")
+    } else {
+        format!("<s><a href=\"{url}\">{title}</a></s>")
+    };
 
     let assignees_html = if item.assignees.is_empty() {
         "<i>Unassigned</i>".to_owned()
@@ -70,32 +76,32 @@ pub fn render_living_card(
             .join(", ")
     };
 
-    let mut meta_lines = vec![format!("<b>Assignee</b> {assignees_html}")];
+    let mut meta_lines = Vec::new();
     if !item.labels.is_empty() {
         let labels_html = item
             .labels
             .iter()
-            .map(|l| format!("<code>{}</code>", escape_html(l)))
+            .map(|l| format!("{} <code>{}</code>", label_icon(l), escape_html(l)))
             .collect::<Vec<_>>()
-            .join(", ");
-        meta_lines.push(format!("<b>Labels</b> {labels_html}"));
+            .join("  ");
+        meta_lines.push(labels_html);
     }
     let fallback_date = format_utc_date(item.updated_at_unix);
     meta_lines.push(format!(
-        "<b>Updated</b> <tg-time unix=\"{}\" format=\"r\">{fallback_date}</tg-time>",
+        "👤 {assignees_html} — 🕒 <tg-time unix=\"{}\" format=\"r\">{fallback_date}</tg-time>",
         item.updated_at_unix
     ));
 
     let mut header = format!(
-        "<b><a href=\"{url}\">{title}</a></b>\n\
-         {status} — <code>{repo_alias}</code> #{}\n\n\
-         <blockquote>{}</blockquote>",
+        "{status_badge} — <code>{repo_alias}</code> #{}\n\
+         {title_html}\n\n\
+         {}",
         item.number,
         meta_lines.join("\n")
     );
 
     if !linked_prs.is_empty() {
-        header.push_str("\n\n<b>Linked PRs</b>");
+        header.push_str("\n\n🔀 <b>Linked PRs</b>");
         for pr in linked_prs {
             let pr_status = status_label(WorkItemKind::PullRequest, pr.state, pr.draft);
             let pr_url = escape_html(&pr.html_url);
@@ -108,17 +114,29 @@ pub fn render_living_card(
         }
     }
 
-    let html = append_body_preview(header, &item.body);
+    let html = if item.state == WorkItemState::Open {
+        append_body_preview(header, &item.body)
+    } else {
+        truncate_chars(&header, MAX_TELEGRAM_CHARS)
+    };
 
     let mut row = vec![InlineKeyboardButton::url(
         format!("Open #{}", item.number),
         item.html_url.clone(),
     )];
     if item.kind == WorkItemKind::Issue && item.state == WorkItemState::Open {
-        row.push(InlineKeyboardButton::callback_primary(
-            "Claim".to_owned(),
-            format!("c:{}:{}", item.repo_alias, item.number),
-        ));
+        let claim_btn = if item.assignees.is_empty() {
+            InlineKeyboardButton::callback_primary(
+                "🙋 Claim".to_owned(),
+                format!("c:{}:{}", item.repo_alias, item.number),
+            )
+        } else {
+            InlineKeyboardButton::callback(
+                "🤝 Join".to_owned(),
+                format!("c:{}:{}", item.repo_alias, item.number),
+            )
+        };
+        row.push(claim_btn);
     }
     let keyboard = InlineKeyboardMarkup {
         inline_keyboard: vec![row],
@@ -146,22 +164,22 @@ pub fn render_lead_digest(
             return None;
         }
         return Some(
-            "<b>Lead Digest</b>\n\n\
-             <blockquote>All clear — <code>0</code> unassigned, <code>0</code> stale, <code>0</code> PRs waiting review.</blockquote>"
+            "📋 <b>Lead Digest</b>\n\n\
+             <blockquote>✅ All clear — <code>0</code> unassigned, <code>0</code> stale, <code>0</code> PRs waiting review.</blockquote>"
                 .to_owned(),
         );
     }
 
     let pr_word = pluralize(summary.prs_waiting_review.len(), "PR", "PRs");
     let mut out = format!(
-        "<b>Lead Digest</b>\n\
-         <code>{}</code> unassigned, <code>{}</code> stale, <code>{}</code> {pr_word} waiting review\n",
+        "📋 <b>Lead Digest</b>\n\
+         🟡 <code>{}</code> unassigned — ⏰ <code>{}</code> stale — 🟣 <code>{}</code> {pr_word} waiting review\n",
         summary.unassigned.len(),
         summary.stale.len(),
         summary.prs_waiting_review.len(),
     );
 
-    append_digest_section(&mut out, "Unassigned", &summary.unassigned, |item| {
+    append_digest_section(&mut out, "🟡 Unassigned", &summary.unassigned, |item| {
         format!(
             "• <code>{}</code> <a href=\"{}\">#{}</a> {}",
             escape_html(&item.repo_alias),
@@ -172,7 +190,7 @@ pub fn render_lead_digest(
     });
     append_digest_section(
         &mut out,
-        &format!("Stale (≥{}d)", summary.stale_days),
+        &format!("⏰ Stale (≥{}d)", summary.stale_days),
         &summary.stale,
         |item| {
             let days = (summary.now_unix - item.updated_at_unix).max(0) / 86_400;
@@ -196,11 +214,19 @@ pub fn render_lead_digest(
     );
     append_digest_section(
         &mut out,
-        "PR Waiting Review",
+        "🟣 PR Waiting Review",
         &summary.prs_waiting_review,
         |item| {
+            let author_suffix = if item.author.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " — {}",
+                    escape_html(&members.display_assignee(&item.author))
+                )
+            };
             format!(
-                "• <code>{}</code> <a href=\"{}\">PR #{}</a> {}",
+                "• <code>{}</code> <a href=\"{}\">PR #{}</a> {}{author_suffix}",
                 escape_html(&item.repo_alias),
                 escape_html(&item.html_url),
                 item.number,
@@ -243,11 +269,10 @@ pub fn render_cockpit_home(
         let issue_word = pluralize(stats.open_issues, "issue", "issues");
         let pr_word = pluralize(stats.open_prs, "PR", "PRs");
         let html = format!(
-            "<b>Cockpit</b>\n\
-             <code>{login}</code> — Lead\n\n\
-             <blockquote><code>{}</code> open {issue_word}, <code>{}</code> unassigned\n\
-             <code>{}</code> open {pr_word}, <code>{}</code> stale (≥{stale_days}d)</blockquote>\n\n\
-             <i>Select a category to open an issue, or use <code>/new</code>.</i>",
+            "🎛 <b>Cockpit</b> — <code>{login}</code> (Lead)\n\n\
+             <blockquote>🟡 <code>{}</code> open {issue_word} ({} unassigned)\n\
+             🟣 <code>{}</code> open {pr_word} — ⏰ <code>{}</code> stale (≥{stale_days}d)</blockquote>\n\n\
+             <i>Pick a category to create an issue, or use <code>/new</code>.</i>",
             stats.open_issues, stats.unassigned_issues, stats.open_prs, stats.stale_items,
         );
 
@@ -258,7 +283,7 @@ pub fn render_cockpit_home(
             .take(6)
             .map(|label| {
                 InlineKeyboardButton::callback(
-                    format!("+ {}", display_label_title(&label)),
+                    format!("{} {}", label_icon(&label), display_label_title(&label)),
                     format!("n:l:{label}"),
                 )
             })
@@ -275,8 +300,8 @@ pub fn render_cockpit_home(
             }
         }
         rows.push(vec![
-            InlineKeyboardButton::callback("Digest Preview".to_owned(), "d:preview".to_owned()),
-            InlineKeyboardButton::callback("Refresh".to_owned(), "s:refresh".to_owned()),
+            InlineKeyboardButton::callback("📋 Digest Preview".to_owned(), "d:preview".to_owned()),
+            InlineKeyboardButton::callback("🔄 Refresh".to_owned(), "s:refresh".to_owned()),
         ]);
 
         return (
@@ -289,16 +314,15 @@ pub fn render_cockpit_home(
 
     let pr_word = pluralize(stats.open_prs, "PR", "PRs");
     let html = format!(
-        "<b>Cockpit</b>\n\
-         <code>{login}</code> — Member\n\n\
-         <blockquote><code>{}</code> assigned to you\n\
-         <code>{}</code> unassigned open, <code>{}</code> open {pr_word}</blockquote>\n\n\
-         Tap <b>Claim</b> on any open card in the group to assign yourself.",
+        "🎛 <b>Cockpit</b> — <code>{login}</code> (Member)\n\n\
+         <blockquote>👤 <code>{}</code> assigned to you\n\
+         🟡 <code>{}</code> unassigned — 🟣 <code>{}</code> open {pr_word}</blockquote>\n\n\
+         Tap <b>🙋 Claim</b> (or <b>🤝 Join</b>) on any open card in the group.",
         stats.assigned_to_me, stats.unassigned_issues, stats.open_prs,
     );
     let kb = InlineKeyboardMarkup {
         inline_keyboard: vec![vec![InlineKeyboardButton::callback(
-            "Refresh".to_owned(),
+            "🔄 Refresh".to_owned(),
             "s:refresh".to_owned(),
         )]],
     };
@@ -311,9 +335,10 @@ pub fn render_repo_picker(
     repos: &[RepoRef],
     routes: &[TopicRoute],
 ) -> (String, InlineKeyboardMarkup) {
+    let icon = label_icon(label);
     let label_title = escape_html(&display_label_title(label));
     let html = format!(
-        "<b>New {label_title}</b>\n\
+        "<b>{icon} New {label_title}</b>\n\
          <i>Step 1 of 2</i>\n\n\
          Choose a repository."
     );
@@ -332,7 +357,7 @@ pub fn render_repo_picker(
         .map(<[InlineKeyboardButton]>::to_vec)
         .collect();
     rows.push(vec![InlineKeyboardButton::callback(
-        "Back".to_owned(),
+        "← Back".to_owned(),
         "s:home".to_owned(),
     )]);
 
@@ -346,9 +371,10 @@ pub fn render_repo_picker(
 
 #[must_use]
 pub fn render_title_prompt(label: &str, repo_alias: &str) -> (String, InlineKeyboardMarkup) {
+    let icon = label_icon(label);
     let label_title = escape_html(&display_label_title(label));
     let html = format!(
-        "<b>New {label_title}</b>\n\
+        "<b>{icon} New {label_title}</b>\n\
          <i>Step 2 of 2</i>\n\n\
          <blockquote><b>Repo</b> <code>{}</code>\n\
          <b>Label</b> <code>{}</code></blockquote>\n\n\
@@ -359,8 +385,8 @@ pub fn render_title_prompt(label: &str, repo_alias: &str) -> (String, InlineKeyb
     );
     let kb = InlineKeyboardMarkup {
         inline_keyboard: vec![vec![
-            InlineKeyboardButton::callback("Change Repo".to_owned(), format!("n:l:{label}")),
-            InlineKeyboardButton::callback("Cancel".to_owned(), "n:cancel".to_owned()),
+            InlineKeyboardButton::callback("← Change Repo".to_owned(), format!("n:l:{label}")),
+            InlineKeyboardButton::callback("✖ Cancel".to_owned(), "n:cancel".to_owned()),
         ]],
     };
     (html, kb)
@@ -379,8 +405,8 @@ pub fn render_draft_submitted(label: &str, repo_alias: &str) -> String {
 pub fn render_digest_preview_keyboard() -> InlineKeyboardMarkup {
     InlineKeyboardMarkup {
         inline_keyboard: vec![vec![
-            InlineKeyboardButton::callback("Refresh".to_owned(), "d:preview".to_owned()),
-            InlineKeyboardButton::callback("Back".to_owned(), "s:home".to_owned()),
+            InlineKeyboardButton::callback("🔄 Refresh".to_owned(), "d:preview".to_owned()),
+            InlineKeyboardButton::callback("← Back".to_owned(), "s:home".to_owned()),
         ]],
     }
 }
@@ -410,7 +436,7 @@ pub fn render_created_reply(
     include_cockpit_button: bool,
 ) -> (String, InlineKeyboardMarkup) {
     let html = format!(
-        "<b>Issue #{} created</b>\n\n\
+        "✅ <b>Issue #{} created</b>\n\n\
          <blockquote><b><a href=\"{}\">{}</a></b>\n\
          <code>{}</code>, <code>{}</code></blockquote>",
         item.number,
@@ -425,7 +451,7 @@ pub fn render_created_reply(
     )];
     if include_cockpit_button {
         row.push(InlineKeyboardButton::callback(
-            "Cockpit".to_owned(),
+            "🎛 Cockpit".to_owned(),
             "s:home".to_owned(),
         ));
     }
@@ -442,12 +468,13 @@ pub fn canonical_route_labels(routes: &[TopicRoute]) -> Vec<String> {
         if route.kind == RouteKind::PullRequest {
             continue;
         }
-        if let Some(first) = route.labels.first()
-            && !labels
+        for label in &route.labels {
+            if !labels
                 .iter()
-                .any(|existing: &String| existing.eq_ignore_ascii_case(first))
-        {
-            labels.push(first.clone());
+                .any(|existing: &String| existing.eq_ignore_ascii_case(label))
+            {
+                labels.push(label.clone());
+            }
         }
     }
     labels
@@ -595,6 +622,43 @@ fn strip_provenance_footer(body: &str) -> &str {
     body
 }
 
+fn label_icon(label: &str) -> &'static str {
+    match label.to_ascii_lowercase().as_str() {
+        "feature" | "feat" | "spec" => "✨",
+        "perf" | "optimasi" | "optimization" => "⚡",
+        "bug" | "fix" => "🐛",
+        "chore" | "docs" | "infra" | "maintenance" => "🔧",
+        "research" | "rnd" => "🧪",
+        _ => "🏷",
+    }
+}
+
+fn card_status_badge(item: &WorkItem, linked_prs: &[LinkedPr]) -> &'static str {
+    match item.kind {
+        WorkItemKind::Issue => match item.state {
+            WorkItemState::Closed | WorkItemState::Merged => "✅ <b>DONE</b>",
+            WorkItemState::Open => {
+                if linked_prs
+                    .iter()
+                    .any(|pr| pr.state == WorkItemState::Open && !pr.draft)
+                {
+                    "🟣 <b>IN REVIEW</b>"
+                } else if !item.assignees.is_empty() {
+                    "🔵 <b>IN PROGRESS</b>"
+                } else {
+                    "🟡 <b>OPEN</b>"
+                }
+            }
+        },
+        WorkItemKind::PullRequest => match (item.state, item.draft) {
+            (WorkItemState::Merged, _) => "✅ <b>PR MERGED</b>",
+            (WorkItemState::Closed, _) => "⛔ <b>PR CLOSED</b>",
+            (WorkItemState::Open, true) => "📝 <b>DRAFT PR</b>",
+            (WorkItemState::Open, false) => "🟣 <b>PR REVIEW</b>",
+        },
+    }
+}
+
 fn status_label(kind: WorkItemKind, state: WorkItemState, draft: bool) -> &'static str {
     match (kind, state, draft) {
         (WorkItemKind::Issue, WorkItemState::Open, _) => "Open",
@@ -645,7 +709,7 @@ mod tests {
     }
 
     #[test]
-    fn card_renders_clean_hierarchy_without_middle_dots_or_arrows() {
+    fn card_renders_rich_icon_states_and_clean_hierarchy() {
         let mut item = WorkItem {
             repo_alias: "intel".to_owned(),
             repo_full_name: "org/intelligence".to_owned(),
@@ -656,39 +720,92 @@ mod tests {
             body: "Detail\n\n---\n_Opened via Telegram by @alice (@alice-dev)_".to_owned(),
             html_url: "https://git.example.com/org/intelligence/issues/7".to_owned(),
             author: "alice-dev".to_owned(),
-            assignees: vec!["alice-dev".to_owned()],
-            labels: vec!["spec".to_owned()],
+            assignees: vec![],
+            labels: vec!["perf".to_owned()],
             draft: false,
             created_at_unix: 1_764_547_200,
             updated_at_unix: 1_764_547_200,
             updated_at_raw: "2026-12-01T00:00:00Z".to_owned(),
         };
 
+        // 1. Unassigned -> OPEN + primary Claim button + expandable body quote (no metadata blockquote)
         let open_card = render_living_card(&item, &[], &members());
         assert_eq!(open_card.keyboard.inline_keyboard[0].len(), 2);
         assert_eq!(open_card.keyboard.inline_keyboard[0][0].text, "Open #7");
         let claim_btn = &open_card.keyboard.inline_keyboard[0][1];
+        assert_eq!(claim_btn.text, "🙋 Claim");
         assert_eq!(claim_btn.style.as_deref(), Some("primary"));
         assert!(claim_btn.callback_data.as_deref().unwrap().len() <= 64);
+        assert!(
+            open_card
+                .html
+                .contains("🟡 <b>OPEN</b> — <code>intel</code> #7")
+        );
+        assert!(open_card.html.contains("⚡ <code>perf</code>"));
+        assert!(open_card.html.contains("👤 <i>Unassigned</i>"));
         assert!(!open_card.html.contains("Opened via Telegram"));
         assert!(!open_card.html.contains('·'));
-        assert!(open_card.html.contains("<blockquote>"));
+        assert!(!open_card.html.contains("<blockquote>"));
+        assert!(
+            open_card
+                .html
+                .contains("<blockquote expandable>Detail</blockquote>")
+        );
         assert!(
             open_card
                 .html
                 .contains("<tg-time unix=\"1764547200\" format=\"r\">")
         );
-        assert!(open_card.html.contains("@alice"));
         assert!(open_card.html.chars().count() <= MAX_TELEGRAM_CHARS);
 
+        // 2. Assigned -> IN PROGRESS + non-primary Join button
+        item.assignees = vec!["alice-dev".to_owned()];
+        let progress_card = render_living_card(&item, &[], &members());
+        assert!(progress_card.html.contains("🔵 <b>IN PROGRESS</b>"));
+        assert!(progress_card.html.contains("👤 @alice"));
+        let join_btn = &progress_card.keyboard.inline_keyboard[0][1];
+        assert_eq!(join_btn.text, "🤝 Join");
+        assert_eq!(join_btn.style, None);
+        assert_ne!(open_card.content_hash, progress_card.content_hash);
+
+        // 3. Ready open PR linked -> IN REVIEW (draft PR keeps IN PROGRESS)
+        let draft_pr = LinkedPr {
+            number: 18,
+            title: "WIP optimization".to_owned(),
+            html_url: "https://git.example.com/org/intelligence/pulls/18".to_owned(),
+            state: WorkItemState::Open,
+            draft: true,
+            author: "alice-dev".to_owned(),
+        };
+        let draft_card = render_living_card(&item, &[draft_pr], &members());
+        assert!(draft_card.html.contains("🔵 <b>IN PROGRESS</b>"));
+
+        let ready_pr = LinkedPr {
+            number: 18,
+            title: "Reduce prompt tokens".to_owned(),
+            html_url: "https://git.example.com/org/intelligence/pulls/18".to_owned(),
+            state: WorkItemState::Open,
+            draft: false,
+            author: "alice-dev".to_owned(),
+        };
+        let review_card = render_living_card(&item, std::slice::from_ref(&ready_pr), &members());
+        assert!(review_card.html.contains("🟣 <b>IN REVIEW</b>"));
+        assert!(review_card.html.contains("🔀 <b>Linked PRs</b>"));
+        assert!(review_card.html.contains("PR #18"));
+
+        // 4. Closed -> DONE, strikethrough title, compact (no body preview), only Open #7 button
         item.state = WorkItemState::Closed;
-        let closed_card = render_living_card(&item, &[], &members());
+        let closed_card = render_living_card(&item, &[ready_pr], &members());
         assert_eq!(closed_card.keyboard.inline_keyboard[0].len(), 1);
-        assert_ne!(open_card.content_hash, closed_card.content_hash);
+        assert_eq!(closed_card.keyboard.inline_keyboard[0][0].text, "Open #7");
+        assert!(closed_card.html.contains("✅ <b>DONE</b>"));
+        assert!(closed_card.html.contains("<s><a href="));
+        assert!(!closed_card.html.contains("<blockquote expandable>"));
+        assert_ne!(review_card.content_hash, closed_card.content_hash);
     }
 
     #[test]
-    fn digest_renders_grouped_blockquotes_without_middle_dots_or_quiet() {
+    fn digest_renders_rich_sections_with_pr_author_and_quiet() {
         let empty = DigestSummary {
             now_unix: 1_000_000,
             stale_days: 3,
@@ -698,7 +815,8 @@ mod tests {
         };
         assert!(render_lead_digest(&empty, &members(), true).is_none());
         let all_clear = render_lead_digest(&empty, &members(), false).unwrap();
-        assert!(all_clear.contains("All clear"));
+        assert!(all_clear.contains("📋 <b>Lead Digest</b>"));
+        assert!(all_clear.contains("✅ All clear"));
         assert!(all_clear.contains("<blockquote>"));
         assert!(!all_clear.contains('·'));
 
@@ -711,14 +829,26 @@ mod tests {
                 kind: WorkItemKind::Issue,
                 title: "Need spec".to_owned(),
                 html_url: "https://git.example.com/5".to_owned(),
+                author: "lead-dev".to_owned(),
                 assignees: vec![],
                 updated_at_unix: 900_000,
             }],
             stale: vec![],
-            prs_waiting_review: vec![],
+            prs_waiting_review: vec![DigestItem {
+                repo_alias: "intel".to_owned(),
+                number: 18,
+                kind: WorkItemKind::PullRequest,
+                title: "Speed up prompt".to_owned(),
+                html_url: "https://git.example.com/pulls/18".to_owned(),
+                author: "alice-dev".to_owned(),
+                assignees: vec![],
+                updated_at_unix: 950_000,
+            }],
         };
         let html = render_lead_digest(&populated, &members(), true).unwrap();
-        assert!(html.contains("<b>Unassigned</b> (1)\n<blockquote>"));
+        assert!(html.contains("<b>🟡 Unassigned</b> (1)\n<blockquote>"));
+        assert!(html.contains("<b>🟣 PR Waiting Review</b> (1)\n<blockquote>"));
+        assert!(html.contains("PR #18</a> Speed up prompt — @alice"));
         assert!(html.contains("</blockquote>"));
         assert!(html.contains("#5"));
         assert!(!html.contains('·'));
@@ -742,14 +872,13 @@ mod tests {
             TopicRoute {
                 repos: vec![],
                 kind: RouteKind::Issue,
-                labels: vec!["spec".to_owned(), "task".to_owned()],
+                labels: vec![
+                    "feature".to_owned(),
+                    "perf".to_owned(),
+                    "bug".to_owned(),
+                    "chore".to_owned(),
+                ],
                 target: TopicTarget::Topic(20),
-            },
-            TopicRoute {
-                repos: vec!["agents".to_owned()],
-                kind: RouteKind::Issue,
-                labels: vec!["optimasi".to_owned(), "rnd".to_owned()],
-                target: TopicTarget::Topic(30),
             },
             TopicRoute {
                 repos: vec![],
@@ -758,6 +887,11 @@ mod tests {
                 target: TopicTarget::Topic(40),
             },
         ];
+        assert_eq!(
+            canonical_route_labels(&routes),
+            vec!["feature", "perf", "bug", "chore"]
+        );
+
         let stats = CockpitStats {
             open_issues: 4,
             unassigned_issues: 2,
@@ -776,23 +910,33 @@ mod tests {
         assert!(lead_html.contains("<code>4</code> open issues"));
         assert!(lead_html.contains("<code>1</code> open PR"));
         assert!(!lead_html.contains('·'));
-        assert_eq!(lead_kb.inline_keyboard.len(), 2);
-        assert_eq!(lead_kb.inline_keyboard[0][0].text, "+ Spec");
+        assert_eq!(lead_kb.inline_keyboard.len(), 3);
+        assert_eq!(lead_kb.inline_keyboard[0][0].text, "✨ Feature");
         assert_eq!(
             lead_kb.inline_keyboard[0][0].callback_data.as_deref(),
-            Some("n:l:spec")
+            Some("n:l:feature")
         );
-        assert_eq!(lead_kb.inline_keyboard[0][1].text, "+ Optimasi");
+        assert_eq!(lead_kb.inline_keyboard[0][1].text, "⚡ Perf");
         assert_eq!(
             lead_kb.inline_keyboard[0][1].callback_data.as_deref(),
-            Some("n:l:optimasi")
+            Some("n:l:perf")
         );
+        assert_eq!(lead_kb.inline_keyboard[1][0].text, "🐛 Bug");
         assert_eq!(
             lead_kb.inline_keyboard[1][0].callback_data.as_deref(),
+            Some("n:l:bug")
+        );
+        assert_eq!(lead_kb.inline_keyboard[1][1].text, "🔧 Chore");
+        assert_eq!(
+            lead_kb.inline_keyboard[1][1].callback_data.as_deref(),
+            Some("n:l:chore")
+        );
+        assert_eq!(
+            lead_kb.inline_keyboard[2][0].callback_data.as_deref(),
             Some("d:preview")
         );
         assert_eq!(
-            lead_kb.inline_keyboard[1][1].callback_data.as_deref(),
+            lead_kb.inline_keyboard[2][1].callback_data.as_deref(),
             Some("s:refresh")
         );
 
@@ -804,6 +948,7 @@ mod tests {
         };
         let (mem_html, mem_kb) = render_cockpit_home(Some(&reg), 2, &repos, &routes, &stats, 3);
         assert!(mem_html.contains("<code>2</code> assigned to you"));
+        assert!(mem_html.contains("<b>🙋 Claim</b> (or <b>🤝 Join</b>)"));
         assert_eq!(mem_kb.inline_keyboard.len(), 1);
         assert_eq!(
             mem_kb.inline_keyboard[0][0].callback_data.as_deref(),
@@ -853,7 +998,7 @@ mod tests {
         ];
 
         let (spec_html, spec_kb) = render_repo_picker("spec", &repos, &routes);
-        assert!(spec_html.contains("<b>New Spec</b>"));
+        assert!(spec_html.contains("New Spec</b>"));
         assert!(spec_html.contains("Step 1 of 2"));
         assert_eq!(spec_kb.inline_keyboard[0].len(), 2);
         assert_eq!(

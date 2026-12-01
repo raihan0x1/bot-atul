@@ -97,6 +97,8 @@ async fn main() {
         "starting bot-atul Telegram Forum Cockpit"
     );
 
+    engine.refresh_existing_cards().await;
+
     let poll_engine = engine.clone();
     let updates_engine = engine.clone();
     let digest_engine = engine.clone();

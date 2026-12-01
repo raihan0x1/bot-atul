@@ -61,6 +61,29 @@ struct LeadIssueInput<'a> {
 }
 
 impl Engine {
+    pub async fn refresh_existing_cards(&self) {
+        let cards = match self.state.list_living_cards().await {
+            Ok(cards) => cards,
+            Err(err) => {
+                warn!(error = %err, "failed to list living cards for startup refresh");
+                return;
+            }
+        };
+        for (repo_alias, number) in cards {
+            if *self.shutdown.borrow() {
+                break;
+            }
+            if let Err(err) = self.sync_card_for_number(&repo_alias, number).await {
+                warn!(
+                    repo = %repo_alias,
+                    number,
+                    error = %err,
+                    "failed to refresh living card on startup"
+                );
+            }
+        }
+    }
+
     pub async fn reconcile_all_repos(&self) {
         for repo in &self.config.repos {
             if *self.shutdown.borrow() {
@@ -782,6 +805,16 @@ impl Engine {
             return Ok(());
         };
 
+        let existing_item = self.state.get_work_item(repo_alias, number).await?;
+        let already_assigned = existing_item.as_ref().is_some_and(|item| {
+            item.assignees
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case(&member.forge_login))
+        });
+        let was_unassigned = existing_item
+            .as_ref()
+            .is_none_or(|item| item.assignees.is_empty());
+
         match self
             .forge
             .claim_issue(repo, number, &member.forge_login)
@@ -791,13 +824,15 @@ impl Engine {
                 if let Err(err) = self.reconcile_repo(repo).await {
                     warn!(error = %err, "claimed on Forge, failed immediate card refresh");
                 }
+                let toast = if already_assigned {
+                    format!("Already on #{number}")
+                } else if was_unassigned {
+                    format!("✅ Claimed #{number}")
+                } else {
+                    format!("🤝 Joined #{number}")
+                };
                 self.telegram
-                    .answer_callback_query(
-                        &cb.id,
-                        Some(&format!("✅ Claimed #{number}")),
-                        false,
-                        &self.shutdown,
-                    )
+                    .answer_callback_query(&cb.id, Some(&toast), false, &self.shutdown)
                     .await?;
             }
             Err(err) => {

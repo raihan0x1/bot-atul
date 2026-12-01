@@ -8,7 +8,7 @@ poll_interval_secs = 15
 group_id = -1001234567890
 # Topic ID for the weekday Lead Digest.
 # Omit this field to post into General; NEVER set 1.
-digest_topic_id = 42
+digest_topic_id = 84
 
 [routing]
 # Optional fallback Topic ID when no [[routes]] entry matches.
@@ -37,14 +37,8 @@ name = "ml-service"
 [[routes]]
 repos = ["api", "ml"]
 kind = "issue" # "issue" | "pull_request" | "any"
-labels = ["spec"]
+labels = ["feature", "perf", "bug", "chore"]
 topic_id = 42
-
-[[routes]]
-repos = ["api", "ml"]
-kind = "issue"
-labels = ["optimasi"]
-topic_id = 84
 
 [[routes]]
 kind = "pull_request"
