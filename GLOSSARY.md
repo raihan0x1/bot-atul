@@ -25,5 +25,5 @@ A scheduled summary posted to a Forum Topic highlighting unassigned Work Items, 
 _Avoid_: Reminder, report, standup, pulse
 
 **Member Map**:
-The directory pairing a Telegram user identity with a Forge account for work attribution and mentions.
+The directory pairing a Telegram user identity, role (`lead` or `member`), and Forge account for permissions, attribution, and mentions.
 _Avoid_: User table, account link, auth map

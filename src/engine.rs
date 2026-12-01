@@ -244,6 +244,18 @@ impl Engine {
                 .await?;
             return Ok(());
         };
+        if !member.role.is_lead() {
+            self.telegram
+                .send_message(
+                    msg.chat.id,
+                    reply_topic,
+                    "Only leads can create issues via /new.",
+                    None,
+                    &self.shutdown,
+                )
+                .await?;
+            return Ok(());
+        }
 
         let Some(repo) = self.config.find_repo(&args.repo_alias) else {
             let valid = self

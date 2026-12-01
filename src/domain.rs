@@ -152,11 +152,26 @@ pub struct TopicRoute {
     pub target: TopicTarget,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MemberRole {
+    Lead,
+    #[default]
+    Member,
+}
+
+impl MemberRole {
+    #[must_use]
+    pub fn is_lead(self) -> bool {
+        matches!(self, Self::Lead)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Member {
     pub telegram_id: i64,
     pub telegram_username: Option<String>,
     pub forge_login: String,
+    pub role: MemberRole,
 }
 
 #[derive(Debug, Clone, Default)]

@@ -5,7 +5,7 @@ use jiff::tz::TimeZone;
 use serde::Deserialize;
 use thiserror::Error;
 
-use crate::domain::{Member, MemberMap, RepoRef, RouteKind, TopicRoute, TopicTarget};
+use crate::domain::{Member, MemberMap, MemberRole, RepoRef, RouteKind, TopicRoute, TopicTarget};
 
 const DEFAULT_CONFIG_PATH: &str = "config.toml";
 const DEFAULT_STATE_DB_PATH: &str = "data/state.db";
@@ -168,6 +168,8 @@ struct RawMember {
     telegram_id: i64,
     telegram_username: Option<String>,
     forge_login: String,
+    #[serde(default = "default_member_role")]
+    role: String,
 }
 
 fn default_poll_interval() -> u64 {
@@ -196,6 +198,10 @@ fn default_stale_days() -> u32 {
 
 fn default_route_kind() -> String {
     "any".to_owned()
+}
+
+fn default_member_role() -> String {
+    "member".to_owned()
 }
 
 impl Config {
@@ -334,17 +340,25 @@ impl Config {
             });
         }
 
-        let members = MemberMap::new(
-            raw.members
-                .into_iter()
-                .map(|m| Member {
-                    telegram_id: m.telegram_id,
-                    telegram_username: m.telegram_username,
-                    forge_login: m.forge_login,
-                })
-                .collect(),
-        )
-        .map_err(ConfigError::Validation)?;
+        let mut parsed_members = Vec::with_capacity(raw.members.len());
+        for (idx, m) in raw.members.into_iter().enumerate() {
+            let role = match m.role.trim().to_ascii_lowercase().as_str() {
+                "lead" => MemberRole::Lead,
+                "member" => MemberRole::Member,
+                other => {
+                    return Err(ConfigError::Validation(format!(
+                        "members[{idx}].role `{other}` must be `lead` or `member`"
+                    )));
+                }
+            };
+            parsed_members.push(Member {
+                telegram_id: m.telegram_id,
+                telegram_username: m.telegram_username,
+                forge_login: m.forge_login,
+                role,
+            });
+        }
+        let members = MemberMap::new(parsed_members).map_err(ConfigError::Validation)?;
 
         Ok(Self {
             forge: ForgeConfig {
@@ -479,6 +493,12 @@ topic_id = 10
 telegram_id = 111
 telegram_username = "@alice"
 forge_login = "alice-dev"
+role = "lead"
+
+[[members]]
+telegram_id = 222
+telegram_username = "bob"
+forge_login = "bob-dev"
 "#;
 
     #[test]
@@ -486,14 +506,19 @@ forge_login = "alice-dev"
         let cfg = Config::from_toml_str(VALID_TOML, dummy_secrets()).expect("valid config");
         assert_eq!(cfg.forge.base_url, "https://git.example.com");
         assert_eq!(cfg.telegram.digest_topic, TopicTarget::Topic(42));
+        let alice = cfg.members.by_telegram_id(111).unwrap();
+        assert_eq!(alice.telegram_username.as_deref(), Some("alice"));
+        assert_eq!(alice.role, MemberRole::Lead);
         assert_eq!(
-            cfg.members
-                .by_telegram_id(111)
-                .unwrap()
-                .telegram_username
-                .as_deref(),
-            Some("alice")
+            cfg.members.by_telegram_id(222).unwrap().role,
+            MemberRole::Member
         );
+    }
+
+    #[test]
+    fn rejects_invalid_member_role() {
+        let bad_role = VALID_TOML.replace(r#"role = "lead""#, r#"role = "admin""#);
+        assert!(Config::from_toml_str(&bad_role, dummy_secrets()).is_err());
     }
 
     #[test]

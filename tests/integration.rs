@@ -216,6 +216,7 @@ topic_id = 30
 telegram_id = 111
 telegram_username = "alice"
 forge_login = "alice-dev"
+role = "lead"
 
 [[members]]
 telegram_id = 222
@@ -639,7 +640,7 @@ async fn engine_end_to_end_living_cards_pr_merge_claim_new_and_digest() {
     assert!(tg_reqs[0].target.ends_with("/answerCallbackQuery"));
     assert!(tg_reqs[0].body.contains("not in Member Map"));
 
-    // 5. Claim callback from mapped user @alice -> assigns on Forge, edits card, answers callback.
+    // 5. Claim callback from regular member @bob -> assigns on Forge, edits card, answers callback.
     engine
         .handle_telegram_update(Update {
             update_id: 2,
@@ -647,9 +648,9 @@ async fn engine_end_to_end_living_cards_pr_merge_claim_new_and_digest() {
             callback_query: Some(CallbackQuery {
                 id: "cb_ok".to_owned(),
                 from: TelegramUser {
-                    id: 111,
-                    username: Some("alice".to_owned()),
-                    first_name: "Alice".to_owned(),
+                    id: 222,
+                    username: Some("bob".to_owned()),
+                    first_name: "Bob".to_owned(),
                 },
                 message: Some(CallbackMessage {
                     chat: Chat {
@@ -668,7 +669,7 @@ async fn engine_end_to_end_living_cards_pr_merge_claim_new_and_digest() {
     assert!(
         tg_reqs
             .iter()
-            .any(|r| r.target.ends_with("/editMessageText") && r.body.contains("@alice"))
+            .any(|r| r.target.ends_with("/editMessageText") && r.body.contains("@bob"))
     );
     assert!(
         tg_reqs
@@ -676,12 +677,12 @@ async fn engine_end_to_end_living_cards_pr_merge_claim_new_and_digest() {
             .any(|r| r.target.ends_with("/answerCallbackQuery") && r.body.contains("Claimed #1"))
     );
 
-    // 6. `/new` command in DM from mapped user @bob -> creates issue #4 with provenance footer & Living Card.
+    // 6a. `/new` command from non-lead @bob -> rejected without creating Forge issue.
     engine
         .handle_telegram_update(Update {
             update_id: 3,
             message: Some(Message {
-                message_id: 500,
+                message_id: 499,
                 message_thread_id: None,
                 chat: Chat {
                     id: 222,
@@ -691,6 +692,39 @@ async fn engine_end_to_end_living_cards_pr_merge_claim_new_and_digest() {
                     id: 222,
                     username: Some("bob".to_owned()),
                     first_name: "Bob".to_owned(),
+                }),
+                text: Some("/new intel spec Unauthorized task".to_owned()),
+            }),
+            callback_query: None,
+        })
+        .await
+        .unwrap();
+    {
+        let st = forge_state.lock().unwrap();
+        assert!(st.items.iter().all(|v| v["number"] != 4));
+    }
+    let tg_reqs = tg_server.take_requests();
+    assert!(
+        tg_reqs
+            .iter()
+            .any(|r| r.target.ends_with("/sendMessage") && r.body.contains("Only leads"))
+    );
+
+    // 6b. `/new` command in DM from lead @alice -> creates issue #4 with provenance footer & Living Card.
+    engine
+        .handle_telegram_update(Update {
+            update_id: 4,
+            message: Some(Message {
+                message_id: 500,
+                message_thread_id: None,
+                chat: Chat {
+                    id: 111,
+                    kind: "private".to_owned(),
+                },
+                from: Some(TelegramUser {
+                    id: 111,
+                    username: Some("alice".to_owned()),
+                    first_name: "Alice".to_owned(),
                 }),
                 text: Some("/new intel spec Optimize query\nCheck index usage".to_owned()),
             }),
@@ -705,7 +739,7 @@ async fn engine_end_to_end_living_cards_pr_merge_claim_new_and_digest() {
             created_item["body"]
                 .as_str()
                 .unwrap()
-                .contains("_Opened via Telegram by @bob (@bob-dev)_")
+                .contains("_Opened via Telegram by @alice (@alice-dev)_")
         );
     }
     let tg_reqs = tg_server.take_requests();

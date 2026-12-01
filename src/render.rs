@@ -294,13 +294,14 @@ fn hash_card(html: &str, keyboard: &InlineKeyboardMarkup) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::{DigestItem, Member};
+    use crate::domain::{DigestItem, Member, MemberRole};
 
     fn members() -> MemberMap {
         MemberMap::new(vec![Member {
             telegram_id: 1,
             telegram_username: Some("alice".to_owned()),
             forge_login: "alice-dev".to_owned(),
+            role: MemberRole::Member,
         }])
         .unwrap()
     }
