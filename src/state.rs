@@ -32,6 +32,16 @@ pub struct LivingCardRecord {
     pub content_hash: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DmDraft {
+    pub telegram_id: i64,
+    pub chat_id: i64,
+    pub prompt_message_id: i64,
+    pub label: String,
+    pub repo_alias: String,
+    pub updated_at_unix: i64,
+}
+
 #[derive(Clone)]
 pub struct StateStore {
     conn: Arc<Mutex<Connection>>,
@@ -515,6 +525,69 @@ impl StateStore {
         })
         .await
     }
+
+    pub async fn upsert_dm_draft(&self, draft: &DmDraft) -> Result<(), StateError> {
+        let draft = draft.clone();
+        self.with_conn(move |conn| {
+            conn.execute(
+                "INSERT INTO dm_drafts (
+                    telegram_id, chat_id, prompt_message_id, label, repo_alias, updated_at_unix
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(telegram_id) DO UPDATE SET
+                    chat_id = excluded.chat_id,
+                    prompt_message_id = excluded.prompt_message_id,
+                    label = excluded.label,
+                    repo_alias = excluded.repo_alias,
+                    updated_at_unix = excluded.updated_at_unix",
+                params![
+                    draft.telegram_id,
+                    draft.chat_id,
+                    draft.prompt_message_id,
+                    draft.label,
+                    draft.repo_alias,
+                    draft.updated_at_unix,
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn get_dm_draft(&self, telegram_id: i64) -> Result<Option<DmDraft>, StateError> {
+        self.with_conn(move |conn| {
+            let row = conn
+                .query_row(
+                    "SELECT telegram_id, chat_id, prompt_message_id, label, repo_alias, updated_at_unix
+                     FROM dm_drafts
+                     WHERE telegram_id = ?1",
+                    params![telegram_id],
+                    |r| {
+                        Ok(DmDraft {
+                            telegram_id: r.get(0)?,
+                            chat_id: r.get(1)?,
+                            prompt_message_id: r.get(2)?,
+                            label: r.get(3)?,
+                            repo_alias: r.get(4)?,
+                            updated_at_unix: r.get(5)?,
+                        })
+                    },
+                )
+                .optional()?;
+            Ok(row)
+        })
+        .await
+    }
+
+    pub async fn clear_dm_draft(&self, telegram_id: i64) -> Result<(), StateError> {
+        self.with_conn(move |conn| {
+            conn.execute(
+                "DELETE FROM dm_drafts WHERE telegram_id = ?1",
+                params![telegram_id],
+            )?;
+            Ok(())
+        })
+        .await
+    }
 }
 
 fn init_schema(conn: &Connection) -> Result<(), StateError> {
@@ -567,6 +640,15 @@ fn init_schema(conn: &Connection) -> Result<(), StateError> {
          CREATE TABLE IF NOT EXISTS kv_meta (
              key TEXT PRIMARY KEY,
              value TEXT NOT NULL
+         );
+
+         CREATE TABLE IF NOT EXISTS dm_drafts (
+             telegram_id INTEGER PRIMARY KEY,
+             chat_id INTEGER NOT NULL,
+             prompt_message_id INTEGER NOT NULL,
+             label TEXT NOT NULL,
+             repo_alias TEXT NOT NULL,
+             updated_at_unix INTEGER NOT NULL
          );",
     )?;
     Ok(())
@@ -696,5 +778,36 @@ mod tests {
         assert_eq!(digest.unassigned.len(), 1);
         assert_eq!(digest.prs_waiting_review.len(), 1);
         assert_eq!(digest.stale.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn manages_dm_draft_lifecycle() {
+        let store = StateStore::open_in_memory().await.unwrap();
+        assert!(store.get_dm_draft(101).await.unwrap().is_none());
+
+        let first = DmDraft {
+            telegram_id: 101,
+            chat_id: 101,
+            prompt_message_id: 55,
+            label: "spec".to_owned(),
+            repo_alias: "intel".to_owned(),
+            updated_at_unix: 1_000,
+        };
+        store.upsert_dm_draft(&first).await.unwrap();
+        assert_eq!(store.get_dm_draft(101).await.unwrap(), Some(first));
+
+        let updated = DmDraft {
+            telegram_id: 101,
+            chat_id: 101,
+            prompt_message_id: 56,
+            label: "optimasi".to_owned(),
+            repo_alias: "agents".to_owned(),
+            updated_at_unix: 1_200,
+        };
+        store.upsert_dm_draft(&updated).await.unwrap();
+        assert_eq!(store.get_dm_draft(101).await.unwrap(), Some(updated));
+
+        store.clear_dm_draft(101).await.unwrap();
+        assert!(store.get_dm_draft(101).await.unwrap().is_none());
     }
 }

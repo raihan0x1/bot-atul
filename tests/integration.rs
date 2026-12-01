@@ -755,7 +755,7 @@ async fn engine_end_to_end_living_cards_pr_merge_claim_new_and_digest() {
     assert!(
         tg_reqs
             .iter()
-            .any(|r| r.target.ends_with("/sendMessage") && r.body.contains("Issue Created"))
+            .any(|r| r.target.ends_with("/sendMessage") && r.body.contains("Issue #4 created"))
     );
 
     // 7. Lead Digest once per day (second call same date is idempotent no-op).
@@ -830,11 +830,15 @@ async fn engine_end_to_end_living_cards_pr_merge_claim_new_and_digest() {
     let tg_reqs = tg_server.take_requests();
     assert_eq!(tg_reqs.len(), 2);
     let start_body: Value = serde_json::from_str(&tg_reqs[0].body).unwrap();
-    assert!(start_body["text"].as_str().unwrap().contains("Live Queue"));
-    assert!(start_body["text"].as_str().unwrap().contains("intel"));
+    assert!(start_body["text"].as_str().unwrap().contains("Cockpit"));
+    assert!(start_body["text"].as_str().unwrap().contains("open issues"));
     assert_eq!(
-        start_body["reply_markup"]["inline_keyboard"][0][0]["copy_text"]["text"],
-        json!("/new intel spec ")
+        start_body["reply_markup"]["inline_keyboard"][0][0]["callback_data"],
+        json!("n:l:spec")
+    );
+    assert_eq!(
+        start_body["reply_markup"]["inline_keyboard"][0][1]["callback_data"],
+        json!("n:l:optimasi")
     );
     assert_eq!(
         start_body["reply_markup"]["inline_keyboard"][1][0]["callback_data"],
@@ -851,7 +855,7 @@ async fn engine_end_to_end_living_cards_pr_merge_claim_new_and_digest() {
         json!("999")
     );
 
-    // Refresh in DM edits in-place; Digest Preview allowed for lead and rejected for member.
+    // Refresh & Digest Preview in DM edit in-place; Digest Preview allowed for lead and rejected for member.
     engine
         .handle_telegram_update(Update {
             update_id: 7,
@@ -928,16 +932,251 @@ async fn engine_end_to_end_living_cards_pr_merge_claim_new_and_digest() {
     assert!(
         tg_reqs
             .iter()
-            .any(|r| r.target.ends_with("/editMessageText") && r.body.contains("Live Queue"))
+            .any(|r| r.target.ends_with("/editMessageText") && r.body.contains("open issues"))
     );
     assert!(
         tg_reqs
             .iter()
             .any(|r| r.target.ends_with("/answerCallbackQuery") && r.body.contains("Only leads"))
     );
+    assert!(tg_reqs.iter().any(|r| {
+        r.target.ends_with("/editMessageText")
+            && r.body.contains("Lead Digest")
+            && r.body.contains("s:home")
+    }));
+}
+
+fn dm_callback_update(update_id: i64, user_id: i64, msg_id: i64, data: &str) -> Update {
+    let username = match user_id {
+        111 => Some("alice".to_owned()),
+        222 => Some("bob".to_owned()),
+        _ => None,
+    };
+    Update {
+        update_id,
+        message: None,
+        callback_query: Some(CallbackQuery {
+            id: format!("cb_{update_id}"),
+            from: TelegramUser {
+                id: user_id,
+                username,
+                first_name: "User".to_owned(),
+            },
+            message: Some(CallbackMessage {
+                chat: Chat {
+                    id: user_id,
+                    kind: "private".to_owned(),
+                },
+                message_id: msg_id,
+                date: 1_700_000_000,
+            }),
+            data: Some(data.to_owned()),
+        }),
+    }
+}
+
+fn dm_text_update(update_id: i64, user_id: i64, msg_id: i64, text: &str) -> Update {
+    Update {
+        update_id,
+        message: Some(Message {
+            message_id: msg_id,
+            message_thread_id: None,
+            chat: Chat {
+                id: user_id,
+                kind: "private".to_owned(),
+            },
+            from: Some(TelegramUser {
+                id: user_id,
+                username: Some("alice".to_owned()),
+                first_name: "Alice".to_owned(),
+            }),
+            text: Some(text.to_owned()),
+        }),
+        callback_query: None,
+    }
+}
+
+#[tokio::test]
+async fn interactive_dm_selector_creates_issue_and_supports_cancel() {
+    let created_items = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let created_items_srv = Arc::clone(&created_items);
+
+    let forge_server = MockServer::start(move |req| {
+        if req.method == "GET"
+            && req
+                .target
+                .starts_with("/api/v1/repos/org/intelligence/labels")
+        {
+            return (200, json!([{"id": 10, "name": "spec"}]));
+        }
+        if req.method == "POST" && req.target == "/api/v1/repos/org/intelligence/issues" {
+            let body: Value = serde_json::from_str(&req.body).unwrap();
+            let mut list = created_items_srv.lock().unwrap();
+            let num = (list.len() + 1) as u64;
+            let item = issue_json(
+                num,
+                "open",
+                body["title"].as_str().unwrap(),
+                body["body"].as_str().unwrap(),
+                &["spec"],
+                &[],
+                None,
+                "2026-12-01T10:00:00Z",
+            );
+            list.push(item.clone());
+            return (201, item);
+        }
+        (404, json!({}))
+    })
+    .await;
+
+    let next_msg_id = Arc::new(Mutex::new(200i64));
+    let tg_server = MockServer::start(move |req| {
+        if req.target.ends_with("/sendMessage") {
+            let mut id = next_msg_id.lock().unwrap();
+            *id += 1;
+            return (200, json!({"ok": true, "result": {"message_id": *id}}));
+        }
+        if req.target.ends_with("/editMessageText") || req.target.ends_with("/answerCallbackQuery")
+        {
+            return (200, json!({"ok": true, "result": true}));
+        }
+        (404, json!({"ok": false}))
+    })
+    .await;
+
+    let config = test_config(&forge_server.base_url, &tg_server.base_url);
+    let state = StateStore::open_in_memory().await.unwrap();
+    let forge = Arc::new(GiteaForge::new(&config.forge.base_url, "pat").unwrap());
+    let telegram = Arc::new(
+        TelegramClient::with_group_spacing(&config.telegram.api_base_url, "tok", Duration::ZERO)
+            .unwrap(),
+    );
+    let (_tx, shutdown) = watch::channel(false);
+
+    let engine = Engine {
+        config: Arc::clone(&config),
+        state: state.clone(),
+        forge,
+        telegram,
+        shutdown,
+    };
+
+    // 1. Lead taps category button -> edits DM in-place to Step 1 Repo Picker.
+    engine
+        .handle_telegram_update(dm_callback_update(1, 111, 50, "n:l:spec"))
+        .await
+        .unwrap();
+    let tg_reqs = tg_server.take_requests();
+    assert!(tg_reqs.iter().any(|r| {
+        r.target.ends_with("/editMessageText")
+            && r.body.contains("Step 1 of 2")
+            && r.body.contains("n:r:intel:spec")
+            && r.body.contains("s:home")
+    }));
+
+    // 2. Non-lead taps n:l:spec -> alert only, no edit.
+    engine
+        .handle_telegram_update(dm_callback_update(2, 222, 60, "n:l:spec"))
+        .await
+        .unwrap();
+    let tg_reqs = tg_server.take_requests();
+    assert_eq!(tg_reqs.len(), 1);
+    assert!(
+        tg_reqs[0].target.ends_with("/answerCallbackQuery")
+            && tg_reqs[0].body.contains("Only leads")
+    );
+
+    // 3. Lead taps repo -> edits DM in-place to Step 2 prompt and persists draft.
+    engine
+        .handle_telegram_update(dm_callback_update(3, 111, 50, "n:r:intel:spec"))
+        .await
+        .unwrap();
+    assert!(state.get_dm_draft(111).await.unwrap().is_some());
+    let tg_reqs = tg_server.take_requests();
     assert!(
         tg_reqs
             .iter()
-            .any(|r| r.target.ends_with("/sendMessage") && r.body.contains("Lead Digest"))
+            .any(|r| r.target.ends_with("/editMessageText") && r.body.contains("Step 2 of 2"))
     );
+
+    // 4. Lead taps Cancel -> clears draft and returns Home in-place.
+    engine
+        .handle_telegram_update(dm_callback_update(4, 111, 50, "n:cancel"))
+        .await
+        .unwrap();
+    assert!(state.get_dm_draft(111).await.unwrap().is_none());
+    let tg_reqs = tg_server.take_requests();
+    assert!(
+        tg_reqs
+            .iter()
+            .any(|r| r.target.ends_with("/editMessageText") && r.body.contains("Cockpit"))
+    );
+
+    // 5. Full flow: pick spec -> pick intel -> send plain message -> issue + Living Card created.
+    engine
+        .handle_telegram_update(dm_callback_update(5, 111, 50, "n:l:spec"))
+        .await
+        .unwrap();
+    engine
+        .handle_telegram_update(dm_callback_update(6, 111, 50, "n:r:intel:spec"))
+        .await
+        .unwrap();
+    let _ = tg_server.take_requests();
+    let _ = forge_server.take_requests();
+
+    engine
+        .handle_telegram_update(dm_text_update(
+            7,
+            111,
+            51,
+            "Improve queue\nAdd backoff metric",
+        ))
+        .await
+        .unwrap();
+
+    assert!(state.get_dm_draft(111).await.unwrap().is_none());
+    {
+        let items = created_items.lock().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["title"], json!("Improve queue"));
+        let body = items[0]["body"].as_str().unwrap();
+        assert!(body.contains("Add backoff metric"));
+        assert!(body.contains("_Opened via Telegram by @alice (@alice-dev)_"));
+    }
+
+    let forge_reqs = forge_server.take_requests();
+    assert!(
+        forge_reqs
+            .iter()
+            .any(|r| r.method == "POST" && r.target.ends_with("/issues"))
+    );
+    let tg_reqs = tg_server.take_requests();
+    // Living Card sent to topic 10 in group -100999
+    assert!(tg_reqs.iter().any(|r| {
+        r.target.ends_with("/sendMessage")
+            && r.body.contains("-100999")
+            && r.body.contains("\"message_thread_id\":10")
+            && r.body.contains("Improve queue")
+    }));
+    // Confirmation sent in DM with Cockpit back button
+    assert!(tg_reqs.iter().any(|r| {
+        r.target.ends_with("/sendMessage")
+            && r.body.contains("Issue #1 created")
+            && r.body.contains("s:home")
+    }));
+    // Prompt message updated to submitted state (removing Cancel/Change Repo buttons)
+    assert!(tg_reqs.iter().any(|r| {
+        r.target.ends_with("/editMessageText")
+            && r.body.contains("\"message_id\":50")
+            && r.body.contains("submitted")
+    }));
+
+    // 6. Subsequent plain DM chatter without active draft does nothing.
+    engine
+        .handle_telegram_update(dm_text_update(8, 111, 52, "Just a random note"))
+        .await
+        .unwrap();
+    assert!(tg_server.take_requests().is_empty());
+    assert!(forge_server.take_requests().is_empty());
 }

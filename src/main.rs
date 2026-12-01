@@ -60,15 +60,19 @@ async fn main() {
             &[
                 BotCommand {
                     command: "start",
-                    description: "Show your role, repos, and usage",
-                },
-                BotCommand {
-                    command: "help",
-                    description: "Show available commands and usage",
+                    description: "Open your Cockpit",
                 },
                 BotCommand {
                     command: "new",
-                    description: "Create Forge issue (lead only): /new <repo> <label> <title>",
+                    description: "Create Forge issue (lead only)",
+                },
+                BotCommand {
+                    command: "cancel",
+                    description: "Cancel active issue draft",
+                },
+                BotCommand {
+                    command: "help",
+                    description: "Show Cockpit and commands",
                 },
             ],
             &shutdown_rx,

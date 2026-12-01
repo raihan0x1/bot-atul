@@ -9,18 +9,20 @@ use tokio::sync::watch;
 use tracing::{error, info, warn};
 
 use crate::config::{Config, DigestConfig};
-use crate::domain::{RepoRef, TopicTarget, WorkItemKind, WorkItemState};
+use crate::domain::{Member, RepoRef, TopicTarget, WorkItemKind, WorkItemState};
 use crate::forge::{Forge, ForgeError};
 use crate::render::{
-    render_cockpit_home, render_created_reply, render_lead_digest, render_living_card,
-    render_new_usage,
+    has_issue_route_label, render_cockpit_home, render_created_reply,
+    render_digest_preview_keyboard, render_draft_submitted, render_lead_digest, render_living_card,
+    render_new_usage, render_repo_picker, render_title_prompt,
 };
 use crate::routing::{extract_linked_issue_numbers, resolve_topic_route};
-use crate::state::{LivingCardRecord, StateError, StateStore};
-use crate::telegram::{TelegramClient, TelegramError, Update};
+use crate::state::{DmDraft, LivingCardRecord, StateError, StateStore};
+use crate::telegram::{InlineKeyboardMarkup, TelegramClient, TelegramError, TelegramUser, Update};
 
 const META_UPDATE_OFFSET: &str = "telegram_update_offset";
 const META_LAST_DIGEST_DATE: &str = "last_digest_date";
+const DM_DRAFT_TTL_SECS: i64 = 1_800;
 
 #[derive(Debug, Error)]
 pub enum EngineError {
@@ -46,6 +48,16 @@ struct NewCommandArgs {
     label: String,
     title: String,
     description: String,
+}
+
+struct LeadIssueInput<'a> {
+    msg: &'a crate::telegram::Message,
+    sender: &'a TelegramUser,
+    member: &'a Member,
+    repo: &'a RepoRef,
+    label: &'a str,
+    title: &'a str,
+    description: &'a str,
 }
 
 impl Engine {
@@ -219,71 +231,116 @@ impl Engine {
         };
 
         if is_start_or_help_command(text) {
+            if is_dm && let Some(sender) = msg.from.as_ref() {
+                self.state.clear_dm_draft(sender.id).await?;
+            }
             self.handle_start_or_help(&msg, reply_topic).await?;
             return Ok(());
         }
 
-        let Some(parsed) = parse_new_command(text) else {
-            return Ok(());
-        };
-
-        let args = match parsed {
-            Ok(args) => args,
-            Err(_) => {
-                let usage_html = render_new_usage(&self.config.repos, &self.config.routes);
-                self.telegram
-                    .send_message(msg.chat.id, reply_topic, &usage_html, None, &self.shutdown)
-                    .await?;
-                return Ok(());
-            }
-        };
-
-        let Some(sender) = msg.from.as_ref() else {
-            return Ok(());
-        };
-        let Some(member) = self.config.members.by_telegram_id(sender.id) else {
-            self.telegram
-                .send_message(
-                    msg.chat.id,
-                    reply_topic,
-                    "Your Telegram account is not registered in Member Map.",
-                    None,
-                    &self.shutdown,
-                )
-                .await?;
-            return Ok(());
-        };
-        if !member.role.is_lead() {
-            self.telegram
-                .send_message(
-                    msg.chat.id,
-                    reply_topic,
-                    "Only leads can create issues via /new.",
-                    None,
-                    &self.shutdown,
-                )
-                .await?;
+        if is_dm && is_cancel_command(text) {
+            self.handle_dm_cancel_command(&msg).await?;
             return Ok(());
         }
 
-        let Some(repo) = self.config.find_repo(&args.repo_alias) else {
-            let valid = self
-                .config
-                .repos
-                .iter()
-                .map(|r| format!("<code>{}</code>", r.alias))
-                .collect::<Vec<_>>()
-                .join(", ");
-            self.telegram
-                .send_message(
-                    msg.chat.id,
-                    reply_topic,
-                    &format!("Unknown repo alias. Available: {valid}"),
-                    None,
-                    &self.shutdown,
-                )
-                .await?;
+        if let Some(parsed) = parse_new_command(text) {
+            if is_dm && let Some(sender) = msg.from.as_ref() {
+                self.state.clear_dm_draft(sender.id).await?;
+            }
+            let args = match parsed {
+                Ok(args) => args,
+                Err(_) => {
+                    let usage_html = render_new_usage(&self.config.repos, &self.config.routes);
+                    self.telegram
+                        .send_message(msg.chat.id, reply_topic, &usage_html, None, &self.shutdown)
+                        .await?;
+                    return Ok(());
+                }
+            };
+
+            let Some(sender) = msg.from.as_ref() else {
+                return Ok(());
+            };
+            let Some(member) = self.config.members.by_telegram_id(sender.id) else {
+                self.telegram
+                    .send_message(
+                        msg.chat.id,
+                        reply_topic,
+                        "Your Telegram account is not registered in Member Map.",
+                        None,
+                        &self.shutdown,
+                    )
+                    .await?;
+                return Ok(());
+            };
+            if !member.role.is_lead() {
+                self.telegram
+                    .send_message(
+                        msg.chat.id,
+                        reply_topic,
+                        "Only leads can create issues via /new.",
+                        None,
+                        &self.shutdown,
+                    )
+                    .await?;
+                return Ok(());
+            }
+
+            let Some(repo) = self.config.find_repo(&args.repo_alias) else {
+                let valid = self
+                    .config
+                    .repos
+                    .iter()
+                    .map(|r| format!("<code>{}</code>", r.alias))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                self.telegram
+                    .send_message(
+                        msg.chat.id,
+                        reply_topic,
+                        &format!("Unknown repo alias. Available: {valid}"),
+                        None,
+                        &self.shutdown,
+                    )
+                    .await?;
+                return Ok(());
+            };
+
+            self.create_issue_from_lead(LeadIssueInput {
+                msg: &msg,
+                sender,
+                member,
+                repo,
+                label: &args.label,
+                title: &args.title,
+                description: &args.description,
+            })
+            .await?;
             return Ok(());
+        }
+
+        if is_dm && !text.trim_start().starts_with('/') {
+            self.handle_dm_draft_submission(&msg, text).await?;
+        }
+
+        Ok(())
+    }
+
+    async fn create_issue_from_lead(&self, input: LeadIssueInput<'_>) -> Result<bool, EngineError> {
+        let LeadIssueInput {
+            msg,
+            sender,
+            member,
+            repo,
+            label,
+            title,
+            description,
+        } = input;
+        let is_dm = msg.chat.kind == "private";
+        let reply_topic = if is_dm {
+            None
+        } else {
+            TopicTarget::from_optional_id(msg.message_thread_id).ok()
         };
 
         let mention = member
@@ -301,16 +358,16 @@ impl Engine {
             "---\n_Opened via Telegram by {mention} (@{})_",
             member.forge_login
         );
-        let full_body = if args.description.is_empty() {
+        let full_body = if description.is_empty() {
             footer
         } else {
-            format!("{}\n\n{footer}", args.description)
+            format!("{description}\n\n{footer}")
         };
 
-        let labels = vec![args.label.clone()];
+        let labels = vec![label.to_owned()];
         match self
             .forge
-            .create_issue(repo, &args.title, &full_body, &labels)
+            .create_issue(repo, title, &full_body, &labels)
             .await
         {
             Ok(created) => {
@@ -319,7 +376,7 @@ impl Engine {
                     warn!(error = %err, "issue created on Forge, failed to sync Living Card immediately");
                 }
                 let (reply_html, reply_kb) =
-                    render_created_reply(&repo.alias, &created, &args.label);
+                    render_created_reply(&repo.alias, &created, label, is_dm);
                 self.telegram
                     .send_message(
                         msg.chat.id,
@@ -329,6 +386,7 @@ impl Engine {
                         &self.shutdown,
                     )
                     .await?;
+                Ok(true)
             }
             Err(ForgeError::LabelNotFound { label, repo: name }) => {
                 let err_msg = format!(
@@ -339,9 +397,10 @@ impl Engine {
                 self.telegram
                     .send_message(msg.chat.id, reply_topic, &err_msg, None, &self.shutdown)
                     .await?;
+                Ok(false)
             }
             Err(err) => {
-                error!(error = %err, "failed to create issue from /new");
+                error!(error = %err, "failed to create issue on Forge");
                 self.telegram
                     .send_message(
                         msg.chat.id,
@@ -351,7 +410,130 @@ impl Engine {
                         &self.shutdown,
                     )
                     .await?;
+                Ok(false)
             }
+        }
+    }
+
+    async fn handle_dm_cancel_command(
+        &self,
+        msg: &crate::telegram::Message,
+    ) -> Result<(), EngineError> {
+        let Some(sender) = msg.from.as_ref() else {
+            return Ok(());
+        };
+        let existing = self.state.get_dm_draft(sender.id).await?;
+        self.state.clear_dm_draft(sender.id).await?;
+        if let Some(draft) = existing {
+            let _ = self
+                .telegram
+                .edit_message_text(
+                    draft.chat_id,
+                    draft.prompt_message_id,
+                    "<i>Cancelled.</i>",
+                    None,
+                    &self.shutdown,
+                )
+                .await;
+        }
+        self.handle_start_or_help(msg, None).await?;
+        Ok(())
+    }
+
+    async fn handle_dm_draft_submission(
+        &self,
+        msg: &crate::telegram::Message,
+        text: &str,
+    ) -> Result<(), EngineError> {
+        let Some(sender) = msg.from.as_ref() else {
+            return Ok(());
+        };
+        let Some(draft) = self.state.get_dm_draft(sender.id).await? else {
+            return Ok(());
+        };
+
+        let now_unix = Timestamp::now().as_second();
+        if now_unix - draft.updated_at_unix > DM_DRAFT_TTL_SECS {
+            self.state.clear_dm_draft(sender.id).await?;
+            return Ok(());
+        }
+
+        let Some(member) = self
+            .config
+            .members
+            .by_telegram_id(sender.id)
+            .filter(|m| m.role.is_lead())
+        else {
+            self.state.clear_dm_draft(sender.id).await?;
+            self.telegram
+                .send_message(
+                    msg.chat.id,
+                    None,
+                    "Only leads can create issues.",
+                    None,
+                    &self.shutdown,
+                )
+                .await?;
+            return Ok(());
+        };
+
+        let Some(repo) = self.config.find_repo(&draft.repo_alias) else {
+            self.state.clear_dm_draft(sender.id).await?;
+            self.telegram
+                .send_message(
+                    msg.chat.id,
+                    None,
+                    "Selected repository is no longer configured. Open Cockpit to start again.",
+                    None,
+                    &self.shutdown,
+                )
+                .await?;
+            return Ok(());
+        };
+
+        let trimmed = text.trim();
+        let (title, description) = match trimmed.split_once('\n') {
+            Some((first, rest)) => (first.trim(), rest.trim()),
+            None => (trimmed, ""),
+        };
+        if title.is_empty() {
+            self.telegram
+                .send_message(
+                    msg.chat.id,
+                    None,
+                    "Title cannot be empty. Send a title or tap Cancel.",
+                    None,
+                    &self.shutdown,
+                )
+                .await?;
+            return Ok(());
+        }
+
+        self.state.clear_dm_draft(sender.id).await?;
+        let created = self
+            .create_issue_from_lead(LeadIssueInput {
+                msg,
+                sender,
+                member,
+                repo,
+                label: &draft.label,
+                title,
+                description,
+            })
+            .await?;
+
+        if created {
+            let submitted_html = render_draft_submitted(&draft.label, &draft.repo_alias);
+            let _ = self
+                .telegram
+                .edit_message_text(
+                    draft.chat_id,
+                    draft.prompt_message_id,
+                    &submitted_html,
+                    None,
+                    &self.shutdown,
+                )
+                .await;
         }
 
         Ok(())
@@ -396,44 +578,70 @@ impl Engine {
         Ok(())
     }
 
+    async fn require_lead_callback(
+        &self,
+        cb: &crate::telegram::CallbackQuery,
+        deny_text: &str,
+    ) -> Result<bool, EngineError> {
+        let is_lead = self
+            .config
+            .members
+            .by_telegram_id(cb.from.id)
+            .is_some_and(|m| m.role.is_lead());
+        if !is_lead {
+            self.telegram
+                .answer_callback_query(&cb.id, Some(deny_text), true, &self.shutdown)
+                .await?;
+        }
+        Ok(is_lead)
+    }
+
+    async fn edit_dm_screen(
+        &self,
+        msg: &crate::telegram::CallbackMessage,
+        html: &str,
+        kb: &InlineKeyboardMarkup,
+    ) -> Result<(), EngineError> {
+        self.telegram
+            .edit_message_text(msg.chat.id, msg.message_id, html, Some(kb), &self.shutdown)
+            .await?;
+        Ok(())
+    }
+
     async fn handle_dm_callback(
         &self,
         cb: &crate::telegram::CallbackQuery,
         msg: &crate::telegram::CallbackMessage,
     ) -> Result<(), EngineError> {
-        match cb.data.as_deref() {
-            Some("s:refresh") => {
+        let Some(data) = cb.data.as_deref() else {
+            self.telegram
+                .answer_callback_query(&cb.id, None, false, &self.shutdown)
+                .await?;
+            return Ok(());
+        };
+
+        match data {
+            "s:home" | "s:refresh" | "n:cancel" => {
+                self.state.clear_dm_draft(cb.from.id).await?;
                 let (html, kb) = self.build_cockpit_home(cb.from.id).await?;
+                self.edit_dm_screen(msg, &html, &kb).await?;
+                let toast = match data {
+                    "s:refresh" => Some("Refreshed"),
+                    "n:cancel" => Some("Cancelled"),
+                    _ => None,
+                };
                 self.telegram
-                    .edit_message_text(
-                        msg.chat.id,
-                        msg.message_id,
-                        &html,
-                        Some(&kb),
-                        &self.shutdown,
-                    )
-                    .await?;
-                self.telegram
-                    .answer_callback_query(&cb.id, Some("Refreshed"), false, &self.shutdown)
+                    .answer_callback_query(&cb.id, toast, false, &self.shutdown)
                     .await?;
             }
-            Some("d:preview") => {
-                let is_lead = self
-                    .config
-                    .members
-                    .by_telegram_id(cb.from.id)
-                    .is_some_and(|m| m.role.is_lead());
-                if !is_lead {
-                    self.telegram
-                        .answer_callback_query(
-                            &cb.id,
-                            Some("Only leads can preview digest."),
-                            true,
-                            &self.shutdown,
-                        )
-                        .await?;
+            "d:preview" => {
+                if !self
+                    .require_lead_callback(cb, "Only leads can preview digest.")
+                    .await?
+                {
                     return Ok(());
                 }
+                self.state.clear_dm_draft(cb.from.id).await?;
                 let summary = self
                     .state
                     .query_digest_summary(
@@ -443,17 +651,87 @@ impl Engine {
                     .await?;
                 let html =
                     render_lead_digest(&summary, &self.config.members, false).unwrap_or_default();
+                let kb = render_digest_preview_keyboard();
+                self.edit_dm_screen(msg, &html, &kb).await?;
                 self.telegram
-                    .send_message(msg.chat.id, None, &html, None, &self.shutdown)
-                    .await?;
-                self.telegram
-                    .answer_callback_query(&cb.id, Some("Digest sent"), false, &self.shutdown)
+                    .answer_callback_query(&cb.id, Some("Updated"), false, &self.shutdown)
                     .await?;
             }
             _ => {
-                self.telegram
-                    .answer_callback_query(&cb.id, None, false, &self.shutdown)
-                    .await?;
+                if let Some(label) = parse_new_label_callback(data) {
+                    if !self
+                        .require_lead_callback(cb, "Only leads can create issues.")
+                        .await?
+                    {
+                        return Ok(());
+                    }
+                    self.state.clear_dm_draft(cb.from.id).await?;
+                    if !has_issue_route_label(label, &self.config.routes) {
+                        self.telegram
+                            .answer_callback_query(
+                                &cb.id,
+                                Some("Category no longer configured."),
+                                true,
+                                &self.shutdown,
+                            )
+                            .await?;
+                        return Ok(());
+                    }
+                    let (html, kb) =
+                        render_repo_picker(label, &self.config.repos, &self.config.routes);
+                    self.edit_dm_screen(msg, &html, &kb).await?;
+                    self.telegram
+                        .answer_callback_query(&cb.id, None, false, &self.shutdown)
+                        .await?;
+                } else if let Some((repo_alias, label)) = parse_new_repo_callback(data) {
+                    if !self
+                        .require_lead_callback(cb, "Only leads can create issues.")
+                        .await?
+                    {
+                        return Ok(());
+                    }
+                    if self.config.find_repo(repo_alias).is_none() {
+                        self.telegram
+                            .answer_callback_query(
+                                &cb.id,
+                                Some("Repository no longer configured."),
+                                true,
+                                &self.shutdown,
+                            )
+                            .await?;
+                        return Ok(());
+                    }
+                    if !has_issue_route_label(label, &self.config.routes) {
+                        self.telegram
+                            .answer_callback_query(
+                                &cb.id,
+                                Some("Category no longer configured."),
+                                true,
+                                &self.shutdown,
+                            )
+                            .await?;
+                        return Ok(());
+                    }
+                    self.state
+                        .upsert_dm_draft(&DmDraft {
+                            telegram_id: cb.from.id,
+                            chat_id: msg.chat.id,
+                            prompt_message_id: msg.message_id,
+                            label: label.to_owned(),
+                            repo_alias: repo_alias.to_owned(),
+                            updated_at_unix: Timestamp::now().as_second(),
+                        })
+                        .await?;
+                    let (html, kb) = render_title_prompt(label, repo_alias);
+                    self.edit_dm_screen(msg, &html, &kb).await?;
+                    self.telegram
+                        .answer_callback_query(&cb.id, None, false, &self.shutdown)
+                        .await?;
+                } else {
+                    self.telegram
+                        .answer_callback_query(&cb.id, None, false, &self.shutdown)
+                        .await?;
+                }
             }
         }
         Ok(())
@@ -685,6 +963,26 @@ fn is_start_or_help_command(text: &str) -> bool {
     cmd == "/start" || cmd.starts_with("/start@") || cmd == "/help" || cmd.starts_with("/help@")
 }
 
+fn is_cancel_command(text: &str) -> bool {
+    let Some(cmd) = text.split_whitespace().next() else {
+        return false;
+    };
+    cmd == "/cancel" || cmd.starts_with("/cancel@")
+}
+
+fn parse_new_label_callback(data: &str) -> Option<&str> {
+    data.strip_prefix("n:l:").filter(|l| !l.is_empty())
+}
+
+fn parse_new_repo_callback(data: &str) -> Option<(&str, &str)> {
+    let rest = data.strip_prefix("n:r:")?;
+    let (repo_alias, label) = rest.split_once(':')?;
+    if repo_alias.is_empty() || label.is_empty() {
+        return None;
+    }
+    Some((repo_alias, label))
+}
+
 fn parse_new_command(text: &str) -> Option<Result<NewCommandArgs, &'static str>> {
     let trimmed = text.trim();
     let (first_line, rest) = match trimmed.split_once('\n') {
@@ -767,5 +1065,23 @@ mod tests {
         assert_eq!(parsed.label, "spec");
         assert_eq!(parsed.title, "Add rate limiter");
         assert_eq!(parsed.description, "Needs 20/min cap");
+    }
+
+    #[test]
+    fn parses_dm_wizard_callbacks_and_cancel_command() {
+        assert_eq!(parse_new_label_callback("n:l:spec"), Some("spec"));
+        assert_eq!(parse_new_label_callback("n:l:"), None);
+        assert_eq!(
+            parse_new_repo_callback("n:r:intel:spec"),
+            Some(("intel", "spec"))
+        );
+        assert_eq!(
+            parse_new_repo_callback("n:r:agents:type:spec"),
+            Some(("agents", "type:spec"))
+        );
+        assert_eq!(parse_new_repo_callback("n:r::spec"), None);
+        assert!(is_cancel_command("/cancel"));
+        assert!(is_cancel_command("/cancel@atul_bot"));
+        assert!(!is_cancel_command("/start"));
     }
 }
