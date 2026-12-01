@@ -65,6 +65,16 @@ impl WorkItemState {
     }
 }
 
+#[must_use]
+pub fn repo_display_name<'a>(repo_full_name: &'a str, repo_alias: &'a str) -> &'a str {
+    repo_full_name
+        .rsplit('/')
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(repo_alias)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkItem {
     pub repo_alias: String,
@@ -82,6 +92,13 @@ pub struct WorkItem {
     pub created_at_unix: i64,
     pub updated_at_unix: i64,
     pub updated_at_raw: String,
+}
+
+impl WorkItem {
+    #[must_use]
+    pub fn repo_display_name(&self) -> &str {
+        repo_display_name(&self.repo_full_name, &self.repo_alias)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -243,6 +260,7 @@ impl MemberMap {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DigestItem {
     pub repo_alias: String,
+    pub repo_full_name: String,
     pub number: u64,
     pub kind: WorkItemKind,
     pub title: String,
@@ -250,6 +268,13 @@ pub struct DigestItem {
     pub author: String,
     pub assignees: Vec<String>,
     pub updated_at_unix: i64,
+}
+
+impl DigestItem {
+    #[must_use]
+    pub fn repo_display_name(&self) -> &str {
+        repo_display_name(&self.repo_full_name, &self.repo_alias)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

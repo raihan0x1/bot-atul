@@ -398,7 +398,7 @@ impl Engine {
                     warn!(error = %err, "issue created on Forge, failed to sync Living Card immediately");
                 }
                 let (reply_html, reply_kb) =
-                    render_created_reply(&repo.alias, &created, label, is_dm);
+                    render_created_reply(&repo.name, &created, label, is_dm);
                 self.telegram
                     .send_message(
                         msg.chat.id,
@@ -545,7 +545,7 @@ impl Engine {
             .await?;
 
         if created {
-            let submitted_html = render_draft_submitted(&draft.label, &draft.repo_alias);
+            let submitted_html = render_draft_submitted(&draft.label, &repo.name);
             let _ = self
                 .telegram
                 .edit_message_text(
@@ -712,7 +712,7 @@ impl Engine {
                     {
                         return Ok(());
                     }
-                    if self.config.find_repo(repo_alias).is_none() {
+                    let Some(repo) = self.config.find_repo(repo_alias) else {
                         self.telegram
                             .answer_callback_query(
                                 &cb.id,
@@ -722,7 +722,7 @@ impl Engine {
                             )
                             .await?;
                         return Ok(());
-                    }
+                    };
                     if !has_issue_route_label(label, &self.config.routes) {
                         self.telegram
                             .answer_callback_query(
@@ -744,7 +744,7 @@ impl Engine {
                             updated_at_unix: Timestamp::now().as_second(),
                         })
                         .await?;
-                    let (html, kb) = render_title_prompt(label, repo_alias);
+                    let (html, kb) = render_title_prompt(label, &repo.name);
                     self.edit_dm_screen(msg, &html, &kb).await?;
                     self.telegram
                         .answer_callback_query(&cb.id, None, false, &self.shutdown)

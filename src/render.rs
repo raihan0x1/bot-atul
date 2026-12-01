@@ -11,6 +11,7 @@ use crate::telegram::{InlineKeyboardButton, InlineKeyboardMarkup};
 const MAX_TELEGRAM_CHARS: usize = 3800;
 const MAX_BODY_PREVIEW_CHARS: usize = 500;
 const MAX_CALLBACK_DATA_BYTES: usize = 64;
+const WORD_BOUNDARY_LOOKBACK: usize = 28;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderedCard {
@@ -58,7 +59,7 @@ pub fn render_living_card(
     let status_badge = card_status_badge(item, linked_prs);
     let url = escape_html(&item.html_url);
     let title = escape_html(&truncate_chars(&item.title, 240));
-    let repo_alias = escape_html(&item.repo_alias);
+    let repo_name = escape_html(item.repo_display_name());
 
     let title_html = if item.state == WorkItemState::Open {
         format!("<b><a href=\"{url}\">{title}</a></b>")
@@ -93,7 +94,7 @@ pub fn render_living_card(
     ));
 
     let mut header = format!(
-        "{status_badge} — <code>{repo_alias}</code> #{}\n\
+        "{status_badge} — <code>{repo_name}</code> #{}\n\
          {title_html}\n\n\
          {}",
         item.number,
@@ -182,7 +183,7 @@ pub fn render_lead_digest(
     append_digest_section(&mut out, "🟡 Unassigned", &summary.unassigned, |item| {
         format!(
             "• <code>{}</code> <a href=\"{}\">#{}</a> {}",
-            escape_html(&item.repo_alias),
+            escape_html(item.repo_display_name()),
             escape_html(&item.html_url),
             item.number,
             escape_html(&truncate_chars(&item.title, 85)),
@@ -205,7 +206,7 @@ pub fn render_lead_digest(
             };
             format!(
                 "• <code>{}</code> <a href=\"{}\">#{}</a> {} — {days}d, {owner}",
-                escape_html(&item.repo_alias),
+                escape_html(item.repo_display_name()),
                 escape_html(&item.html_url),
                 item.number,
                 escape_html(&truncate_chars(&item.title, 75)),
@@ -227,7 +228,7 @@ pub fn render_lead_digest(
             };
             format!(
                 "• <code>{}</code> <a href=\"{}\">PR #{}</a> {}{author_suffix}",
-                escape_html(&item.repo_alias),
+                escape_html(item.repo_display_name()),
                 escape_html(&item.html_url),
                 item.number,
                 escape_html(&truncate_chars(&item.title, 85)),
@@ -375,7 +376,7 @@ pub fn render_repo_picker(
 }
 
 #[must_use]
-pub fn render_title_prompt(label: &str, repo_alias: &str) -> (String, InlineKeyboardMarkup) {
+pub fn render_title_prompt(label: &str, repo_name: &str) -> (String, InlineKeyboardMarkup) {
     let icon = label_icon(label);
     let label_title = escape_html(&display_label_title(label));
     let html = format!(
@@ -385,7 +386,7 @@ pub fn render_title_prompt(label: &str, repo_alias: &str) -> (String, InlineKeyb
          <b>Label</b> <code>{}</code></blockquote>\n\n\
          Send the issue title as your next message.\n\
          Add details on a second line if needed.",
-        escape_html(repo_alias),
+        escape_html(repo_name),
         escape_html(label),
     );
     let kb = InlineKeyboardMarkup {
@@ -398,11 +399,11 @@ pub fn render_title_prompt(label: &str, repo_alias: &str) -> (String, InlineKeyb
 }
 
 #[must_use]
-pub fn render_draft_submitted(label: &str, repo_alias: &str) -> String {
+pub fn render_draft_submitted(label: &str, repo_name: &str) -> String {
     let label_title = escape_html(&display_label_title(label));
     format!(
         "<b>New {label_title}</b>\n<code>{}</code> — submitted",
-        escape_html(repo_alias),
+        escape_html(repo_name),
     )
 }
 
@@ -435,7 +436,7 @@ pub fn render_new_usage(repos: &[RepoRef], routes: &[TopicRoute]) -> String {
 
 #[must_use]
 pub fn render_created_reply(
-    repo_alias: &str,
+    repo_name: &str,
     item: &WorkItem,
     label: &str,
     include_cockpit_button: bool,
@@ -447,7 +448,7 @@ pub fn render_created_reply(
         item.number,
         escape_html(&item.html_url),
         escape_html(&truncate_chars(&item.title, 200)),
-        escape_html(repo_alias),
+        escape_html(repo_name),
         escape_html(label),
     );
     let mut row = vec![InlineKeyboardButton::url(
@@ -584,9 +585,364 @@ fn append_digest_section<F>(
     out.push_str(closing);
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InlineSpan {
+    Text(String),
+    Bold(String),
+    Code(String),
+}
+
+impl InlineSpan {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Text(s) | Self::Bold(s) | Self::Code(s) => s,
+        }
+    }
+
+    fn with_text(&self, text: String) -> Self {
+        match self {
+            Self::Text(_) => Self::Text(text),
+            Self::Bold(_) => Self::Bold(text),
+            Self::Code(_) => Self::Code(text),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PreviewLine {
+    is_heading: bool,
+    spans: Vec<InlineSpan>,
+}
+
+impl PreviewLine {
+    fn visible_chars(&self) -> usize {
+        self.spans.iter().map(|s| s.as_str().chars().count()).sum()
+    }
+}
+
+fn push_blank_line(lines: &mut Vec<PreviewLine>) {
+    if !lines.is_empty() && !lines.last().is_some_and(|l| l.spans.is_empty()) {
+        lines.push(PreviewLine {
+            is_heading: false,
+            spans: Vec::new(),
+        });
+    }
+}
+
+fn is_horizontal_rule(line: &str) -> bool {
+    line.len() >= 3
+        && (line.chars().all(|c| c == '-')
+            || line.chars().all(|c| c == '*')
+            || line.chars().all(|c| c == '_'))
+}
+
+fn parse_atx_heading(line: &str) -> Option<&str> {
+    let hashes = line.bytes().take_while(|&b| b == b'#').count();
+    if !(1..=6).contains(&hashes) {
+        return None;
+    }
+    let rest = &line[hashes..];
+    if !rest.starts_with([' ', '\t']) {
+        return None;
+    }
+    let heading = rest.trim();
+    (!heading.is_empty()).then_some(heading)
+}
+
+fn push_bold_and_code_spans(spans: &mut Vec<InlineSpan>, input: &str) {
+    let mut pos = 0;
+    let mut bold_buf = String::new();
+    while pos < input.len() {
+        let rest = &input[pos..];
+        if rest.starts_with('`')
+            && let Some(end) = rest[1..].find('`')
+        {
+            let inner = &rest[1..1 + end];
+            if !inner.is_empty() {
+                if !bold_buf.is_empty() {
+                    spans.push(InlineSpan::Bold(std::mem::take(&mut bold_buf)));
+                }
+                spans.push(InlineSpan::Code(inner.to_owned()));
+                pos += 1 + end + 1;
+                continue;
+            }
+        }
+        let ch = rest.chars().next().expect("non-empty rest");
+        bold_buf.push(ch);
+        pos += ch.len_utf8();
+    }
+    if !bold_buf.is_empty() {
+        spans.push(InlineSpan::Bold(bold_buf));
+    }
+}
+
+fn parse_inline_spans(line: &str) -> Vec<InlineSpan> {
+    let mut spans = Vec::new();
+    let mut text_buf = String::new();
+    let mut pos = 0;
+
+    while pos < line.len() {
+        let rest = &line[pos..];
+        if rest.starts_with('`')
+            && let Some(end) = rest[1..].find('`')
+        {
+            let inner = &rest[1..1 + end];
+            if !inner.is_empty() {
+                if !text_buf.is_empty() {
+                    spans.push(InlineSpan::Text(std::mem::take(&mut text_buf)));
+                }
+                spans.push(InlineSpan::Code(inner.to_owned()));
+                pos += 1 + end + 1;
+                continue;
+            }
+        }
+        if rest.starts_with("**")
+            && let Some(end) = rest[2..].find("**")
+        {
+            let inner = &rest[2..2 + end];
+            if !inner.is_empty() {
+                if !text_buf.is_empty() {
+                    spans.push(InlineSpan::Text(std::mem::take(&mut text_buf)));
+                }
+                push_bold_and_code_spans(&mut spans, inner);
+                pos += 2 + end + 2;
+                continue;
+            }
+        }
+        let ch = rest.chars().next().expect("non-empty rest");
+        text_buf.push(ch);
+        pos += ch.len_utf8();
+    }
+
+    if !text_buf.is_empty() {
+        spans.push(InlineSpan::Text(text_buf));
+    }
+    spans
+}
+
+fn parse_preview_lines(raw: &str) -> Vec<PreviewLine> {
+    let mut lines = Vec::new();
+    let mut in_fence = false;
+
+    for raw_line in raw.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            if trimmed.is_empty() {
+                push_blank_line(&mut lines);
+            } else {
+                lines.push(PreviewLine {
+                    is_heading: false,
+                    spans: vec![InlineSpan::Code(trimmed.to_owned())],
+                });
+            }
+            continue;
+        }
+        if is_horizontal_rule(trimmed) {
+            continue;
+        }
+        if trimmed.is_empty() {
+            push_blank_line(&mut lines);
+            continue;
+        }
+
+        let mut content = trimmed;
+        while let Some(rest) = content.strip_prefix('>') {
+            content = rest.trim_start();
+        }
+        if content.is_empty() {
+            push_blank_line(&mut lines);
+            continue;
+        }
+        if is_horizontal_rule(content) {
+            continue;
+        }
+
+        if let Some(heading) = parse_atx_heading(content) {
+            let cleaned = heading.replace("**", "");
+            let mut spans = Vec::new();
+            push_bold_and_code_spans(&mut spans, &cleaned);
+            if !spans.is_empty() {
+                lines.push(PreviewLine {
+                    is_heading: true,
+                    spans,
+                });
+            }
+            continue;
+        }
+
+        let normalized = if let Some(rest) = content
+            .strip_prefix("- ")
+            .or_else(|| content.strip_prefix("* "))
+        {
+            format!("• {}", rest.trim_start())
+        } else {
+            content.to_owned()
+        };
+        let spans = parse_inline_spans(&normalized);
+        if !spans.is_empty() {
+            lines.push(PreviewLine {
+                is_heading: false,
+                spans,
+            });
+        }
+    }
+
+    while lines.last().is_some_and(|l| l.spans.is_empty()) {
+        lines.pop();
+    }
+    lines
+}
+
+fn slice_spans(spans: &[InlineSpan], max_chars: usize) -> Vec<InlineSpan> {
+    let mut remaining = max_chars;
+    let mut out = Vec::new();
+    for span in spans {
+        if remaining == 0 {
+            break;
+        }
+        let text = span.as_str();
+        let take = text.chars().count().min(remaining);
+        let chunk: String = text.chars().take(take).collect();
+        if !chunk.is_empty() {
+            out.push(span.with_text(chunk));
+        }
+        remaining -= take;
+    }
+    out
+}
+
+fn truncate_preview_line(line: &PreviewLine, avail: usize) -> Option<PreviewLine> {
+    if avail == 0 {
+        return None;
+    }
+    let chars: Vec<char> = line
+        .spans
+        .iter()
+        .flat_map(|s| s.as_str().chars())
+        .take(avail + 1)
+        .collect();
+    if chars.len() <= avail {
+        return Some(line.clone());
+    }
+
+    let mut cut = if chars[avail].is_whitespace() {
+        avail
+    } else {
+        let min_ws = avail.saturating_sub(WORD_BOUNDARY_LOOKBACK);
+        (min_ws..avail)
+            .rev()
+            .find(|&i| {
+                chars[i].is_whitespace()
+                    && chars[..i].iter().any(|c| !c.is_whitespace() && *c != '•')
+            })
+            .unwrap_or(avail)
+    };
+    while cut > 0 && chars[cut - 1].is_whitespace() {
+        cut -= 1;
+    }
+    if !chars[..cut].iter().any(|c| !c.is_whitespace() && *c != '•') {
+        return None;
+    }
+    Some(PreviewLine {
+        is_heading: line.is_heading,
+        spans: slice_spans(&line.spans, cut),
+    })
+}
+
+fn truncate_preview_lines(lines: &[PreviewLine], budget: usize) -> (Vec<PreviewLine>, bool) {
+    let mut kept = Vec::new();
+    let mut used = 0usize;
+    let mut truncated = false;
+
+    for line in lines {
+        let sep = usize::from(!kept.is_empty());
+        if line.spans.is_empty() {
+            if used + sep >= budget {
+                truncated = true;
+                break;
+            }
+            kept.push(line.clone());
+            used += sep;
+            continue;
+        }
+
+        let line_len = line.visible_chars();
+        if used + sep + line_len <= budget {
+            kept.push(line.clone());
+            used += sep + line_len;
+            continue;
+        }
+
+        truncated = true;
+        if used + sep + 1 >= budget || line.is_heading {
+            break;
+        }
+        let avail = budget - used - sep - 1;
+        if let Some(partial) = truncate_preview_line(line, avail) {
+            kept.push(partial);
+        }
+        break;
+    }
+
+    while let Some(last) = kept.last() {
+        if last.spans.is_empty() || (truncated && last.is_heading) {
+            kept.pop();
+        } else {
+            break;
+        }
+    }
+
+    if kept.is_empty()
+        && budget > 1
+        && let Some(first) = lines.iter().find(|l| !l.spans.is_empty())
+        && let Some(partial) = truncate_preview_line(first, budget - 1)
+    {
+        kept.push(partial);
+    }
+
+    (kept, truncated)
+}
+
+fn render_preview_html(lines: &[PreviewLine], truncated: bool) -> String {
+    let mut out = String::new();
+    for (idx, line) in lines.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        for span in &line.spans {
+            match span {
+                InlineSpan::Text(s) => out.push_str(&escape_html(s)),
+                InlineSpan::Bold(s) => {
+                    out.push_str("<b>");
+                    out.push_str(&escape_html(s));
+                    out.push_str("</b>");
+                }
+                InlineSpan::Code(s) => {
+                    out.push_str("<code>");
+                    out.push_str(&escape_html(s));
+                    out.push_str("</code>");
+                }
+            }
+        }
+    }
+    if truncated && !out.is_empty() {
+        out.push('…');
+    }
+    out
+}
+
 fn append_body_preview(mut header: String, raw_body: &str) -> String {
     let cleaned = strip_provenance_footer(raw_body).trim();
     if cleaned.is_empty() {
+        return truncate_chars(&header, MAX_TELEGRAM_CHARS);
+    }
+
+    let lines = parse_preview_lines(cleaned);
+    if lines.is_empty() {
         return truncate_chars(&header, MAX_TELEGRAM_CHARS);
     }
 
@@ -597,22 +953,25 @@ fn append_body_preview(mut header: String, raw_body: &str) -> String {
         return truncate_chars(&header, MAX_TELEGRAM_CHARS);
     }
 
-    let budget = available.min(MAX_BODY_PREVIEW_CHARS);
-    // Reserve headroom for HTML escapes (&amp; etc.) before fitting inside budget.
-    let mut preview_limit = budget;
-    let escaped_preview = loop {
-        let candidate = truncate_chars(cleaned, preview_limit);
-        let escaped = escape_html(&candidate);
-        if escaped.chars().count() <= budget || preview_limit <= 20 {
-            break escaped;
+    let mut visible_limit = available.min(MAX_BODY_PREVIEW_CHARS);
+    let rendered = loop {
+        let (kept, truncated) = truncate_preview_lines(&lines, visible_limit);
+        let html = render_preview_html(&kept, truncated);
+        if html.chars().count() <= available {
+            break html;
         }
-        preview_limit = (preview_limit * 3) / 4;
+        if visible_limit <= 20 {
+            break String::new();
+        }
+        visible_limit = (visible_limit * 3) / 4;
     };
 
-    header.push_str(&format!(
-        "\n\n<blockquote expandable>{escaped_preview}</blockquote>"
-    ));
-    truncate_chars(&header, MAX_TELEGRAM_CHARS)
+    if !rendered.is_empty() {
+        header.push_str(&format!(
+            "\n\n<blockquote expandable>{rendered}</blockquote>"
+        ));
+    }
+    header
 }
 
 fn strip_provenance_footer(body: &str) -> &str {
@@ -744,7 +1103,7 @@ mod tests {
         assert!(
             open_card
                 .html
-                .contains("🟡 <b>OPEN</b> — <code>intel</code> #7")
+                .contains("🟡 <b>OPEN</b> — <code>intelligence</code> #7")
         );
         assert!(open_card.html.contains("⚡ <code>perf</code>"));
         assert!(open_card.html.contains("👤 <i>Unassigned</i>"));
@@ -830,6 +1189,7 @@ mod tests {
             stale_days: 3,
             unassigned: vec![DigestItem {
                 repo_alias: "intel".to_owned(),
+                repo_full_name: "org/intelligence".to_owned(),
                 number: 5,
                 kind: WorkItemKind::Issue,
                 title: "Need spec".to_owned(),
@@ -841,6 +1201,7 @@ mod tests {
             stale: vec![],
             prs_waiting_review: vec![DigestItem {
                 repo_alias: "intel".to_owned(),
+                repo_full_name: "org/intelligence".to_owned(),
                 number: 18,
                 kind: WorkItemKind::PullRequest,
                 title: "Speed up prompt".to_owned(),
@@ -853,6 +1214,9 @@ mod tests {
         let html = render_lead_digest(&populated, &members(), true).unwrap();
         assert!(html.contains("<b>🟡 Unassigned</b> (1)\n<blockquote>"));
         assert!(html.contains("<b>🟣 PR Waiting Review</b> (1)\n<blockquote>"));
+        assert!(
+            html.contains("<code>intelligence</code> <a href=\"https://git.example.com/5\">#5</a>")
+        );
         assert!(html.contains("PR #18</a> Speed up prompt — @alice"));
         assert!(html.contains("</blockquote>"));
         assert!(html.contains("#5"));
@@ -1046,9 +1410,9 @@ mod tests {
             Some("n:r:agents:optimasi")
         );
 
-        let (prompt_html, prompt_kb) = render_title_prompt("spec", "intel");
+        let (prompt_html, prompt_kb) = render_title_prompt("spec", "intelligence");
         assert!(prompt_html.contains("Step 2 of 2"));
-        assert!(prompt_html.contains("<code>intel</code>"));
+        assert!(prompt_html.contains("<code>intelligence</code>"));
         assert_eq!(
             prompt_kb.inline_keyboard[0][0].callback_data.as_deref(),
             Some("n:l:spec")
@@ -1067,5 +1431,96 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn body_preview_formats_markdown_cleanly_and_preserves_snake_case() {
+        let header = "HEADER".to_owned();
+        let body = "## Context\n\
+            `api-service` calls `/api/v1/images/*` on `media-service` for **Campaign image** (`IMAGE_BACKEND=remote`, `s3_path`).\n\n\
+            > Quoted <script> & \"quotes\"\n\
+            - **Step 1 (`media-service`):** Safe concurrency\n\
+            * Second item with snake_case_name and *single star\n\n\
+            ---\n\
+            _Opened via Telegram by @alice (@alice-dev)_";
+
+        let rendered = append_body_preview(header, body);
+        let preview = rendered
+            .split("<blockquote expandable>")
+            .nth(1)
+            .and_then(|s| s.strip_suffix("</blockquote>"))
+            .expect("expected expandable blockquote");
+
+        assert!(preview.contains("<b>Context</b>"));
+        assert!(preview.contains("<code>api-service</code>"));
+        assert!(preview.contains("<b>Campaign image</b>"));
+        assert!(preview.contains("<code>IMAGE_BACKEND=remote</code>"));
+        assert!(preview.contains("Quoted &lt;script&gt; &amp; &quot;quotes&quot;"));
+        assert!(
+            preview
+                .contains("• <b>Step 1 (</b><code>media-service</code><b>):</b> Safe concurrency")
+        );
+        assert!(preview.contains("• Second item with snake_case_name and *single star"));
+        assert!(!preview.contains("##"));
+        assert!(!preview.contains("**"));
+        assert!(!preview.contains('`'));
+        assert!(!preview.contains("Opened via Telegram"));
+        assert_eq!(
+            preview.matches("<b>").count(),
+            preview.matches("</b>").count()
+        );
+        assert_eq!(
+            preview.matches("<code>").count(),
+            preview.matches("</code>").count()
+        );
+    }
+
+    #[test]
+    fn body_preview_truncates_at_word_boundary_and_drops_orphan_heading() {
+        let intro = "Ringkasan awal untuk fitur generate campaign yang cukup panjang agar mendekati batas pratinjau.";
+        let filler = " Kata tambahan untuk mengisi panjang baris pertama hingga mendekati batas lima ratus karakter di kartu Telegram supaya pemotongan terjadi bersih.";
+        let mut long_para = String::from(intro);
+        for _ in 0..3 {
+            long_para.push_str(filler);
+        }
+        let body = format!(
+            "## Context\n{long_para}\n\n## Scope & Requirements\n1. Pertama adalah langkah berikutnya"
+        );
+
+        let rendered = append_body_preview("HEADER".to_owned(), &body);
+        assert!(rendered.chars().count() <= MAX_TELEGRAM_CHARS);
+        let preview = rendered
+            .split("<blockquote expandable>")
+            .nth(1)
+            .and_then(|s| s.strip_suffix("</blockquote>"))
+            .expect("expected expandable blockquote");
+
+        assert!(preview.ends_with('…'));
+        assert!(!preview.contains("Scope &amp; Requirements"));
+        assert!(!preview.contains("##"));
+        assert!(!preview.contains("**"));
+        assert!(!preview.contains("su…"));
+        assert_eq!(
+            preview.matches("<b>").count(),
+            preview.matches("</b>").count()
+        );
+        assert_eq!(
+            preview.matches("<code>").count(),
+            preview.matches("</code>").count()
+        );
+
+        let heading_only_long = format!("## {}", "Headingpanjang ".repeat(50));
+        let rendered_heading = append_body_preview("HEADER".to_owned(), &heading_only_long);
+        let heading_preview = rendered_heading
+            .split("<blockquote expandable>")
+            .nth(1)
+            .and_then(|s| s.strip_suffix("</blockquote>"))
+            .expect("expected expandable blockquote for single long heading");
+        assert!(heading_preview.starts_with("<b>"));
+        assert!(heading_preview.ends_with("</b>…"));
+        assert_eq!(
+            heading_preview.matches("<b>").count(),
+            heading_preview.matches("</b>").count()
+        );
     }
 }

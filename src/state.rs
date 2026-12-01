@@ -422,7 +422,7 @@ impl StateStore {
     ) -> Result<DigestSummary, StateError> {
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare(
-                "SELECT repo_alias, number, kind, title, html_url, author, assignees_json, updated_at_unix
+                "SELECT repo_alias, repo_full_name, number, kind, title, html_url, author, assignees_json, updated_at_unix
                  FROM work_items
                  WHERE state = 'open'
                  ORDER BY updated_at_unix ASC, repo_alias ASC, number ASC",
@@ -431,13 +431,14 @@ impl StateStore {
             let rows = stmt.query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
                     r.get::<_, String>(3)?,
                     r.get::<_, String>(4)?,
                     r.get::<_, String>(5)?,
                     r.get::<_, String>(6)?,
-                    r.get::<_, i64>(7)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, i64>(8)?,
                 ))
             })?;
 
@@ -449,6 +450,7 @@ impl StateStore {
             for row in rows {
                 let (
                     repo_alias,
+                    repo_full_name,
                     number,
                     kind_str,
                     title,
@@ -461,6 +463,7 @@ impl StateStore {
                 let assignees: Vec<String> = serde_json::from_str(&assignees_json)?;
                 let item = DigestItem {
                     repo_alias,
+                    repo_full_name,
                     number: number as u64,
                     kind,
                     title,
@@ -801,6 +804,7 @@ mod tests {
 
         let digest = store.query_digest_summary(300_000, 3).await.unwrap();
         assert_eq!(digest.unassigned.len(), 1);
+        assert_eq!(digest.unassigned[0].repo_display_name(), "intelligence");
         assert_eq!(digest.prs_waiting_review.len(), 1);
         assert_eq!(digest.stale.len(), 2);
     }

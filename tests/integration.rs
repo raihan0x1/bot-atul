@@ -601,7 +601,7 @@ async fn engine_end_to_end_living_cards_pr_merge_claim_new_and_digest() {
         json!("primary")
     );
     let card_text = send_body["text"].as_str().unwrap();
-    assert!(card_text.contains("#1"));
+    assert!(card_text.contains("<code>intelligence</code> #1"));
     assert!(card_text.contains("PR #3"));
 
     // 2. Identical re-poll: 0 Telegram requests!
@@ -858,6 +858,7 @@ async fn engine_end_to_end_living_cards_pr_merge_claim_new_and_digest() {
     let digest_body: Value = serde_json::from_str(&tg_reqs[0].body).unwrap();
     assert_eq!(digest_body["message_thread_id"], json!(42));
     let digest_html = digest_body["text"].as_str().unwrap();
+    assert!(digest_html.contains("<code>intelligence</code>"));
     assert!(digest_html.contains("Unassigned"));
     assert!(digest_html.contains("Stale"));
     assert!(digest_html.contains("PR Waiting Review"));
@@ -1241,6 +1242,7 @@ async fn interactive_dm_selector_creates_issue_and_supports_cancel() {
     assert!(tg_reqs.iter().any(|r| {
         r.target.ends_with("/sendMessage")
             && r.body.contains("Issue #1 created")
+            && r.body.contains("<code>intelligence</code>")
             && r.body.contains("s:home")
     }));
     // Prompt message updated to submitted state (removing Cancel/Change Repo buttons)
