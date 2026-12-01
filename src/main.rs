@@ -57,10 +57,20 @@ async fn main() {
 
     if let Err(err) = telegram
         .set_my_commands(
-            &[BotCommand {
-                command: "new",
-                description: "Create Forge issue: /new <repo> <label> <title>",
-            }],
+            &[
+                BotCommand {
+                    command: "start",
+                    description: "Show your role, repos, and usage",
+                },
+                BotCommand {
+                    command: "help",
+                    description: "Show available commands and usage",
+                },
+                BotCommand {
+                    command: "new",
+                    description: "Create Forge issue (lead only): /new <repo> <label> <title>",
+                },
+            ],
             &shutdown_rx,
         )
         .await

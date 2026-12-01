@@ -779,4 +779,56 @@ async fn engine_end_to_end_living_cards_pr_merge_claim_new_and_digest() {
     assert!(digest_html.contains("Unassigned"));
     assert!(digest_html.contains("Stale"));
     assert!(digest_html.contains("PR Waiting Review"));
+
+    // 8. `/start` in DM replies with role & repos for mapped lead and Telegram ID for unmapped user.
+    engine
+        .handle_telegram_update(Update {
+            update_id: 5,
+            message: Some(Message {
+                message_id: 501,
+                message_thread_id: None,
+                chat: Chat {
+                    id: 111,
+                    kind: "private".to_owned(),
+                },
+                from: Some(TelegramUser {
+                    id: 111,
+                    username: Some("alice".to_owned()),
+                    first_name: "Alice".to_owned(),
+                }),
+                text: Some("/start".to_owned()),
+            }),
+            callback_query: None,
+        })
+        .await
+        .unwrap();
+    engine
+        .handle_telegram_update(Update {
+            update_id: 6,
+            message: Some(Message {
+                message_id: 502,
+                message_thread_id: None,
+                chat: Chat {
+                    id: 999,
+                    kind: "private".to_owned(),
+                },
+                from: Some(TelegramUser {
+                    id: 999,
+                    username: None,
+                    first_name: "Stranger".to_owned(),
+                }),
+                text: Some("/help".to_owned()),
+            }),
+            callback_query: None,
+        })
+        .await
+        .unwrap();
+    let tg_reqs = tg_server.take_requests();
+    assert_eq!(tg_reqs.len(), 2);
+    assert!(
+        tg_reqs[0].body.contains("Role:")
+            && tg_reqs[0].body.contains("Lead")
+            && tg_reqs[0].body.contains("intel")
+    );
+    assert!(tg_reqs[1].body.contains("999"));
 }

@@ -209,14 +209,19 @@ impl Engine {
         let Some(text) = msg.text.as_deref() else {
             return Ok(());
         };
-        let Some(parsed) = parse_new_command(text) else {
-            return Ok(());
-        };
-
         let reply_topic = if is_dm {
             None
         } else {
             TopicTarget::from_optional_id(msg.message_thread_id).ok()
+        };
+
+        if is_start_or_help_command(text) {
+            self.handle_start_or_help(&msg, reply_topic).await?;
+            return Ok(());
+        }
+
+        let Some(parsed) = parse_new_command(text) else {
+            return Ok(());
         };
 
         let args = match parsed {
@@ -344,6 +349,55 @@ impl Engine {
             }
         }
 
+        Ok(())
+    }
+
+    async fn handle_start_or_help(
+        &self,
+        msg: &crate::telegram::Message,
+        reply_topic: Option<TopicTarget>,
+    ) -> Result<(), EngineError> {
+        let Some(sender) = msg.from.as_ref() else {
+            return Ok(());
+        };
+        let html = match self.config.members.by_telegram_id(sender.id) {
+            Some(member) => {
+                let repos = self
+                    .config
+                    .repos
+                    .iter()
+                    .map(|r| format!("<code>{}</code>", crate::render::escape_html(&r.alias)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let login = crate::render::escape_html(&member.forge_login);
+                if member.role.is_lead() {
+                    format!(
+                        "🤖 <b>bot-atul — Telegram Forum Cockpit</b>\n\
+                         <b>Role:</b> Lead (<code>{login}</code>)\n\
+                         <b>Repos:</b> {repos}\n\n\
+                         • Create issue: <code>/new &lt;repo&gt; &lt;label&gt; &lt;title&gt;</code>\n\
+                         <i>(Add description on a second line if needed.)</i>\n\
+                         • Claim tasks directly via <b>🙋 Claim</b> on cards in the group."
+                    )
+                } else {
+                    format!(
+                        "🤖 <b>bot-atul — Telegram Forum Cockpit</b>\n\
+                         <b>Role:</b> Member (<code>{login}</code>)\n\
+                         <b>Repos:</b> {repos}\n\n\
+                         • Issues and PRs appear as Living Cards in group topics.\n\
+                         • Tap <b>🙋 Claim</b> on an open card to assign yourself on Forge.\n\
+                         • <i>Creating issues via /new is restricted to leads.</i>"
+                    )
+                }
+            }
+            None => format!(
+                "🤖 <b>bot-atul</b>\nYour Telegram ID (<code>{}</code>) is not registered in Member Map yet.",
+                sender.id
+            ),
+        };
+        self.telegram
+            .send_message(msg.chat.id, reply_topic, &html, None, &self.shutdown)
+            .await?;
         Ok(())
     }
 
@@ -561,6 +615,13 @@ pub fn next_digest_run_after(now: Timestamp, digest: &DigestConfig) -> Option<(T
     let dt = date.at(digest.time.hour, digest.time.minute, 0, 0);
     let target_zoned = dt.to_zoned_datetime(digest.timezone.clone()).ok()?;
     Some((target_zoned.timestamp(), date.to_string()))
+}
+
+fn is_start_or_help_command(text: &str) -> bool {
+    let Some(cmd) = text.split_whitespace().next() else {
+        return false;
+    };
+    cmd == "/start" || cmd.starts_with("/start@") || cmd == "/help" || cmd.starts_with("/help@")
 }
 
 fn parse_new_command(text: &str) -> Option<Result<NewCommandArgs, &'static str>> {
