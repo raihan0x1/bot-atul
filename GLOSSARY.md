@@ -21,7 +21,7 @@ The single Telegram message in a Forum Topic that mirrors a Work Item and stays 
 _Avoid_: Notification, ticket card, post, alert
 
 **Lead Digest**:
-A scheduled summary posted to a Forum Topic highlighting unassigned Work Items, stale Work Items, and pull requests awaiting review.
+A scheduled summary posted to a Forum Topic highlighting unassigned Work Items, in-progress Work Items, stale Work Items, and pull requests awaiting review.
 _Avoid_: Reminder, report, standup, pulse
 
 **Member Map**:

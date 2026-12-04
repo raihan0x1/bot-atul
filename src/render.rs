@@ -3,8 +3,8 @@ use jiff::tz::TimeZone;
 use sha2::{Digest, Sha256};
 
 use crate::domain::{
-    CockpitStats, DigestSummary, LinkedPr, Member, MemberMap, RepoRef, RouteKind, TopicRoute,
-    WorkItem, WorkItemKind, WorkItemState,
+    CockpitStats, DigestItem, DigestSummary, LinkedPr, Member, MemberMap, RepoRef, RouteKind,
+    TopicRoute, WorkItem, WorkItemKind, WorkItemState,
 };
 use crate::telegram::{InlineKeyboardButton, InlineKeyboardMarkup};
 
@@ -70,11 +70,7 @@ pub fn render_living_card(
     let assignees_html = if item.assignees.is_empty() {
         "<i>Unassigned</i>".to_owned()
     } else {
-        item.assignees
-            .iter()
-            .map(|login| escape_html(&members.display_assignee(login)))
-            .collect::<Vec<_>>()
-            .join(", ")
+        format_assignees(&item.assignees, members)
     };
 
     let mut meta_lines = Vec::new();
@@ -158,76 +154,77 @@ pub fn render_lead_digest(
     quiet_when_empty: bool,
 ) -> Option<String> {
     if summary.unassigned.is_empty()
-        && summary.stale.is_empty()
+        && summary.in_progress.is_empty()
+        && summary.draft_prs.is_empty()
         && summary.prs_waiting_review.is_empty()
+        && summary.stale.is_empty()
     {
         if quiet_when_empty {
             return None;
         }
         return Some(
             "📋 <b>Lead Digest</b>\n\n\
-             <blockquote>✅ All clear — <code>0</code> unassigned, <code>0</code> stale, <code>0</code> PRs waiting review.</blockquote>"
+             <blockquote>✅ All clear — <code>0</code> unassigned, <code>0</code> in progress, <code>0</code> PRs waiting review, <code>0</code> stale.</blockquote>"
                 .to_owned(),
         );
     }
 
     let pr_word = pluralize(summary.prs_waiting_review.len(), "PR", "PRs");
+    let draft_part = if summary.draft_prs.is_empty() {
+        String::new()
+    } else {
+        format!(" — 📝 <code>{}</code> draft", summary.draft_prs.len())
+    };
     let mut out = format!(
         "📋 <b>Lead Digest</b>\n\
-         🟡 <code>{}</code> unassigned — ⏰ <code>{}</code> stale — 🟣 <code>{}</code> {pr_word} waiting review\n",
+         🟡 <code>{}</code> unassigned — 🔵 <code>{}</code> in progress\n\
+         🟣 <code>{}</code> {pr_word} waiting review{draft_part} — ⏰ <code>{}</code> stale\n",
         summary.unassigned.len(),
-        summary.stale.len(),
+        summary.in_progress.len(),
         summary.prs_waiting_review.len(),
+        summary.stale.len(),
     );
 
-    append_digest_section(&mut out, "🟡 Unassigned", &summary.unassigned, |item| {
-        format!(
-            "• <code>{}</code> <a href=\"{}\">#{}</a> {}",
-            escape_html(item.repo_display_name()),
-            escape_html(&item.html_url),
-            item.number,
-            escape_html(&truncate_chars(&item.title, 85)),
-        )
-    });
-    append_digest_section(
-        &mut out,
+    let mut sections = Vec::new();
+    push_digest_section(
+        &mut sections,
+        "🟣 PR Waiting Review",
+        &summary.prs_waiting_review,
+        |item| format_pr_digest_row(item, members),
+    );
+    push_digest_section(
+        &mut sections,
         &format!("⏰ Stale (≥{}d)", summary.stale_days),
         &summary.stale,
         |item| {
             let days = (summary.now_unix - item.updated_at_unix).max(0) / 86_400;
-            let owner = if item.assignees.is_empty() {
-                "unassigned".to_owned()
+            let ref_label = match (item.kind, item.draft) {
+                (WorkItemKind::PullRequest, true) => format!("Draft PR #{}", item.number),
+                (WorkItemKind::PullRequest, false) => format!("PR #{}", item.number),
+                (WorkItemKind::Issue, _) => format!("#{}", item.number),
+            };
+            let owner = if !item.assignees.is_empty() {
+                format_assignees(&item.assignees, members)
+            } else if item.kind == WorkItemKind::PullRequest && !item.author.is_empty() {
+                escape_html(&members.display_assignee(&item.author))
             } else {
-                item.assignees
-                    .iter()
-                    .map(|a| escape_html(&members.display_assignee(a)))
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                "unassigned".to_owned()
             };
             format!(
-                "• <code>{}</code> <a href=\"{}\">#{}</a> {} — {days}d, {owner}",
+                "• <code>{}</code> <a href=\"{}\">{ref_label}</a> {} — {days}d, {owner}",
                 escape_html(item.repo_display_name()),
                 escape_html(&item.html_url),
-                item.number,
                 escape_html(&truncate_chars(&item.title, 75)),
             )
         },
     );
-    append_digest_section(
-        &mut out,
-        "🟣 PR Waiting Review",
-        &summary.prs_waiting_review,
+    push_digest_section(
+        &mut sections,
+        "🟡 Unassigned",
+        &summary.unassigned,
         |item| {
-            let author_suffix = if item.author.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    " — {}",
-                    escape_html(&members.display_assignee(&item.author))
-                )
-            };
             format!(
-                "• <code>{}</code> <a href=\"{}\">PR #{}</a> {}{author_suffix}",
+                "• <code>{}</code> <a href=\"{}\">#{}</a> {}",
                 escape_html(item.repo_display_name()),
                 escape_html(&item.html_url),
                 item.number,
@@ -235,8 +232,81 @@ pub fn render_lead_digest(
             )
         },
     );
+    push_digest_section(
+        &mut sections,
+        "🔵 In Progress",
+        &summary.in_progress,
+        |item| {
+            let owners = if item.assignees.is_empty() {
+                "unassigned".to_owned()
+            } else {
+                format_assignees(&item.assignees, members)
+            };
+            let days = (summary.now_unix - item.updated_at_unix).max(0) / 86_400;
+            let age_suffix = if days >= 1 {
+                format!(", {days}d")
+            } else {
+                String::new()
+            };
+            format!(
+                "• <code>{}</code> <a href=\"{}\">#{}</a> {} — {owners}{age_suffix}",
+                escape_html(item.repo_display_name()),
+                escape_html(&item.html_url),
+                item.number,
+                escape_html(&truncate_chars(&item.title, 75)),
+            )
+        },
+    );
+    push_digest_section(&mut sections, "📝 Draft PR", &summary.draft_prs, |item| {
+        format_pr_digest_row(item, members)
+    });
+
+    let closing_chars = DIGEST_CLOSING.chars().count();
+    let full_lens: Vec<usize> = sections
+        .iter()
+        .map(|section| {
+            let rows_joined_chars = section
+                .rows
+                .iter()
+                .map(|r| r.chars().count())
+                .sum::<usize>()
+                + section.rows.len().saturating_sub(1);
+            section.header.chars().count() + rows_joined_chars + closing_chars
+        })
+        .collect();
+    let total_budget = MAX_TELEGRAM_CHARS.saturating_sub(out.chars().count());
+    let budgets = allocate_section_budgets(&full_lens, total_budget);
+    for (section, budget) in sections.iter().zip(budgets) {
+        append_digest_section_with_budget(&mut out, section, budget);
+    }
 
     Some(out.trim_end().to_owned())
+}
+
+fn format_assignees(assignees: &[String], members: &MemberMap) -> String {
+    assignees
+        .iter()
+        .map(|login| escape_html(&members.display_assignee(login)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn format_pr_digest_row(item: &DigestItem, members: &MemberMap) -> String {
+    let author_suffix = if item.author.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " — {}",
+            escape_html(&members.display_assignee(&item.author))
+        )
+    };
+    format!(
+        "• <code>{}</code> <a href=\"{}\">PR #{}</a> {}{author_suffix}",
+        escape_html(item.repo_display_name()),
+        escape_html(&item.html_url),
+        item.number,
+        escape_html(&truncate_chars(&item.title, 85)),
+    )
 }
 
 #[must_use]
@@ -267,14 +337,28 @@ pub fn render_cockpit_home(
     let login = escape_html(&member.forge_login);
 
     if member.role.is_lead() {
-        let issue_word = pluralize(stats.open_issues, "issue", "issues");
-        let pr_word = pluralize(stats.open_prs, "PR", "PRs");
+        let issue_word = pluralize(stats.open_issues, "open issue", "open issues");
+        let pr_word = pluralize(stats.prs_waiting_review, "PR", "PRs");
+        let in_review_part = if stats.in_review_issues == 0 {
+            String::new()
+        } else {
+            format!(", 🟣 <code>{}</code> in review", stats.in_review_issues)
+        };
+        let draft_part = if stats.draft_prs == 0 {
+            String::new()
+        } else {
+            format!(" — 📝 <code>{}</code> draft", stats.draft_prs)
+        };
         let html = format!(
             "🎛 <b>Cockpit</b> — <code>{login}</code> (Lead)\n\n\
-             <blockquote>🟡 <code>{}</code> open {issue_word} ({} unassigned)\n\
-             🟣 <code>{}</code> open {pr_word} — ⏰ <code>{}</code> stale (≥{stale_days}d)</blockquote>\n\n\
+             <blockquote>📋 <code>{}</code> {issue_word} — 🟡 <code>{}</code> unassigned, 🔵 <code>{}</code> in progress{in_review_part}\n\
+             🟣 <code>{}</code> {pr_word} waiting review{draft_part} — ⏰ <code>{}</code> stale (≥{stale_days}d)</blockquote>\n\n\
              <i>Pick a category to create an issue, or use <code>/new</code>.</i>",
-            stats.open_issues, stats.unassigned_issues, stats.open_prs, stats.stale_items,
+            stats.open_issues,
+            stats.unassigned_issues,
+            stats.in_progress_issues,
+            stats.prs_waiting_review,
+            stats.stale_items,
         );
 
         let max_repo_alias_bytes = repos.iter().map(|r| r.alias.len()).max().unwrap_or(0);
@@ -313,13 +397,22 @@ pub fn render_cockpit_home(
         );
     }
 
-    let pr_word = pluralize(stats.open_prs, "PR", "PRs");
+    let pr_word = pluralize(stats.prs_waiting_review, "PR", "PRs");
+    let draft_part = if stats.draft_prs == 0 {
+        String::new()
+    } else {
+        format!(" ({} draft)", stats.draft_prs)
+    };
     let html = format!(
         "🎛 <b>Cockpit</b> — <code>{login}</code> (Member)\n\n\
          <blockquote>👤 <code>{}</code> assigned to you\n\
-         🟡 <code>{}</code> unassigned — 🟣 <code>{}</code> open {pr_word}</blockquote>\n\n\
+         🟡 <code>{}</code> unassigned — 🔵 <code>{}</code> in progress\n\
+         🟣 <code>{}</code> {pr_word} waiting review{draft_part}</blockquote>\n\n\
          Tap <b>🙋 Claim</b> (or <b>🤝 Join</b>) on any open card in the group.",
-        stats.assigned_to_me, stats.unassigned_issues, stats.open_prs,
+        stats.assigned_to_me,
+        stats.unassigned_issues,
+        stats.in_progress_issues,
+        stats.prs_waiting_review,
     );
     let kb = InlineKeyboardMarkup {
         inline_keyboard: vec![vec![InlineKeyboardButton::callback(
@@ -652,44 +745,128 @@ fn format_utc_date(unix: i64) -> String {
         .unwrap_or_else(|_| "—".to_owned())
 }
 
-fn append_digest_section<F>(
-    out: &mut String,
+const DIGEST_CLOSING: &str = "</blockquote>\n";
+
+struct DigestSection {
+    header: String,
+    rows: Vec<String>,
+}
+
+fn push_digest_section<F>(
+    sections: &mut Vec<DigestSection>,
     heading: &str,
-    items: &[crate::domain::DigestItem],
+    items: &[DigestItem],
     format_row: F,
 ) where
-    F: Fn(&crate::domain::DigestItem) -> String,
+    F: Fn(&DigestItem) -> String,
 {
     if items.is_empty() {
         return;
     }
-    let header = format!("\n<b>{heading}</b> ({})\n<blockquote>", items.len());
-    let closing = "</blockquote>\n";
-    if out.chars().count() + header.chars().count() + closing.chars().count() > MAX_TELEGRAM_CHARS {
-        return;
-    }
+    sections.push(DigestSection {
+        header: format!("\n<b>{heading}</b> ({})\n<blockquote>", items.len()),
+        rows: items.iter().map(format_row).collect(),
+    });
+}
 
-    let mut body = String::new();
-    for (idx, item) in items.iter().enumerate() {
-        let line = format!("{}\n", format_row(item));
-        let projected = out.chars().count()
-            + header.chars().count()
-            + body.chars().count()
-            + line.chars().count()
-            + closing.chars().count()
-            + 36;
-        if projected > MAX_TELEGRAM_CHARS {
-            let remaining = items.len() - idx;
-            body.push_str(&format!("<i>… and {remaining} more</i>"));
+fn allocate_section_budgets(full_lens: &[usize], total_budget: usize) -> Vec<usize> {
+    let mut budgets = vec![0usize; full_lens.len()];
+    let mut uncapped: Vec<usize> = (0..full_lens.len()).collect();
+    let mut remaining = total_budget;
+
+    while !uncapped.is_empty() {
+        let fair_share = remaining / uncapped.len();
+        let mut settled_any = false;
+        let mut next_uncapped = Vec::with_capacity(uncapped.len());
+
+        for idx in uncapped {
+            if full_lens[idx] <= fair_share {
+                budgets[idx] = full_lens[idx];
+                remaining = remaining.saturating_sub(full_lens[idx]);
+                settled_any = true;
+            } else {
+                next_uncapped.push(idx);
+            }
+        }
+
+        uncapped = next_uncapped;
+        if !settled_any {
             break;
         }
-        body.push_str(&line);
     }
 
-    let trimmed_body = body.trim_end_matches('\n');
-    out.push_str(&header);
-    out.push_str(trimmed_body);
-    out.push_str(closing);
+    if !uncapped.is_empty() {
+        let base = remaining / uncapped.len();
+        let extra = remaining % uncapped.len();
+        for (pos, idx) in uncapped.into_iter().enumerate() {
+            budgets[idx] = base + usize::from(pos < extra);
+        }
+    }
+
+    budgets
+}
+
+fn append_digest_section_with_budget(out: &mut String, section: &DigestSection, budget: usize) {
+    let overhead = section.header.chars().count() + DIGEST_CLOSING.chars().count();
+    if budget <= overhead {
+        return;
+    }
+    let body_budget = budget - overhead;
+    let rows_joined_chars = section
+        .rows
+        .iter()
+        .map(|r| r.chars().count())
+        .sum::<usize>()
+        + section.rows.len().saturating_sub(1);
+
+    let mut body = String::new();
+    if rows_joined_chars <= body_budget {
+        for (idx, row) in section.rows.iter().enumerate() {
+            if idx > 0 {
+                body.push('\n');
+            }
+            body.push_str(row);
+        }
+    } else {
+        let total = section.rows.len();
+        let mut body_chars = 0usize;
+        for (idx, row) in section.rows.iter().enumerate() {
+            let sep = usize::from(idx > 0);
+            let row_chars = row.chars().count();
+            let remaining_after = total - idx - 1;
+            let suffix_reserve = if remaining_after > 0 {
+                1 + format!("<i>… and {remaining_after} more</i>")
+                    .chars()
+                    .count()
+            } else {
+                0
+            };
+            if body_chars + sep + row_chars + suffix_reserve <= body_budget {
+                if idx > 0 {
+                    body.push('\n');
+                }
+                body.push_str(row);
+                body_chars += sep + row_chars;
+            } else {
+                let remaining = total - idx;
+                let marker = format!("<i>… and {remaining} more</i>");
+                let marker_chars = marker.chars().count();
+                if body_chars + sep + marker_chars <= body_budget {
+                    if idx > 0 {
+                        body.push('\n');
+                    }
+                    body.push_str(&marker);
+                }
+                break;
+            }
+        }
+    }
+
+    if !body.is_empty() {
+        out.push_str(&section.header);
+        out.push_str(&body);
+        out.push_str(DIGEST_CLOSING);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1159,7 +1336,7 @@ fn hash_card(html: &str, keyboard: &InlineKeyboardMarkup) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::{DigestItem, MemberRole, RouteKind, TopicTarget};
+    use crate::domain::{MemberRole, RouteKind, TopicTarget};
 
     fn members() -> MemberMap {
         MemberMap::new(vec![Member {
@@ -1281,15 +1458,40 @@ mod tests {
             now_unix: 1_000_000,
             stale_days: 3,
             unassigned: vec![],
-            stale: vec![],
+            in_progress: vec![],
+            draft_prs: vec![],
             prs_waiting_review: vec![],
+            stale: vec![],
         };
         assert!(render_lead_digest(&empty, &members(), true).is_none());
         let all_clear = render_lead_digest(&empty, &members(), false).unwrap();
         assert!(all_clear.contains("📋 <b>Lead Digest</b>"));
         assert!(all_clear.contains("✅ All clear"));
+        assert!(all_clear.contains("<code>0</code> in progress"));
         assert!(all_clear.contains("<blockquote>"));
         assert!(!all_clear.contains('·'));
+
+        let only_in_progress = DigestSummary {
+            now_unix: 1_000_000,
+            stale_days: 3,
+            unassigned: vec![],
+            in_progress: vec![DigestItem {
+                repo_alias: "intel".to_owned(),
+                repo_full_name: "org/intelligence".to_owned(),
+                number: 8,
+                kind: WorkItemKind::Issue,
+                draft: false,
+                title: "Wire cache layer".to_owned(),
+                html_url: "https://git.example.com/8".to_owned(),
+                author: "lead-dev".to_owned(),
+                assignees: vec!["alice-dev".to_owned()],
+                updated_at_unix: 970_000,
+            }],
+            draft_prs: vec![],
+            prs_waiting_review: vec![],
+            stale: vec![],
+        };
+        assert!(render_lead_digest(&only_in_progress, &members(), true).is_some());
 
         let populated = DigestSummary {
             now_unix: 1_000_000,
@@ -1299,35 +1501,210 @@ mod tests {
                 repo_full_name: "org/intelligence".to_owned(),
                 number: 5,
                 kind: WorkItemKind::Issue,
+                draft: false,
                 title: "Need spec".to_owned(),
                 html_url: "https://git.example.com/5".to_owned(),
                 author: "lead-dev".to_owned(),
                 assignees: vec![],
                 updated_at_unix: 900_000,
             }],
-            stale: vec![],
+            in_progress: vec![
+                DigestItem {
+                    repo_alias: "intel".to_owned(),
+                    repo_full_name: "org/intelligence".to_owned(),
+                    number: 8,
+                    kind: WorkItemKind::Issue,
+                    draft: false,
+                    title: "Fresh claimed issue".to_owned(),
+                    html_url: "https://git.example.com/8".to_owned(),
+                    author: "lead-dev".to_owned(),
+                    assignees: vec!["alice-dev".to_owned()],
+                    updated_at_unix: 970_000,
+                },
+                DigestItem {
+                    repo_alias: "intel".to_owned(),
+                    repo_full_name: "org/intelligence".to_owned(),
+                    number: 9,
+                    kind: WorkItemKind::Issue,
+                    draft: false,
+                    title: "Two day claimed issue".to_owned(),
+                    html_url: "https://git.example.com/9".to_owned(),
+                    author: "lead-dev".to_owned(),
+                    assignees: vec!["bob-dev".to_owned()],
+                    updated_at_unix: 800_000,
+                },
+            ],
+            draft_prs: vec![DigestItem {
+                repo_alias: "intel".to_owned(),
+                repo_full_name: "org/intelligence".to_owned(),
+                number: 19,
+                kind: WorkItemKind::PullRequest,
+                draft: true,
+                title: "WIP refactor".to_owned(),
+                html_url: "https://git.example.com/pulls/19".to_owned(),
+                author: "alice-dev".to_owned(),
+                assignees: vec![],
+                updated_at_unix: 950_000,
+            }],
             prs_waiting_review: vec![DigestItem {
                 repo_alias: "intel".to_owned(),
                 repo_full_name: "org/intelligence".to_owned(),
                 number: 18,
                 kind: WorkItemKind::PullRequest,
+                draft: false,
                 title: "Speed up prompt".to_owned(),
                 html_url: "https://git.example.com/pulls/18".to_owned(),
                 author: "alice-dev".to_owned(),
                 assignees: vec![],
                 updated_at_unix: 950_000,
             }],
+            stale: vec![
+                DigestItem {
+                    repo_alias: "intel".to_owned(),
+                    repo_full_name: "org/intelligence".to_owned(),
+                    number: 12,
+                    kind: WorkItemKind::PullRequest,
+                    draft: false,
+                    title: "Stale ready PR".to_owned(),
+                    html_url: "https://git.example.com/pulls/12".to_owned(),
+                    author: "alice-dev".to_owned(),
+                    assignees: vec![],
+                    updated_at_unix: 600_000,
+                },
+                DigestItem {
+                    repo_alias: "intel".to_owned(),
+                    repo_full_name: "org/intelligence".to_owned(),
+                    number: 14,
+                    kind: WorkItemKind::PullRequest,
+                    draft: true,
+                    title: "Stale draft PR".to_owned(),
+                    html_url: "https://git.example.com/pulls/14".to_owned(),
+                    author: "alice-dev".to_owned(),
+                    assignees: vec![],
+                    updated_at_unix: 500_000,
+                },
+            ],
         };
         let html = render_lead_digest(&populated, &members(), true).unwrap();
-        assert!(html.contains("<b>🟡 Unassigned</b> (1)\n<blockquote>"));
-        assert!(html.contains("<b>🟣 PR Waiting Review</b> (1)\n<blockquote>"));
+        assert!(html.contains("🟡 <code>1</code> unassigned — 🔵 <code>2</code> in progress"));
+        assert!(html.contains("🟣 <code>1</code> PR waiting review — 📝 <code>1</code> draft — ⏰ <code>2</code> stale"));
+
+        let pos_review = html
+            .find("<b>🟣 PR Waiting Review</b> (1)\n<blockquote>")
+            .unwrap();
+        let pos_stale = html
+            .find("<b>⏰ Stale (≥3d)</b> (2)\n<blockquote>")
+            .unwrap();
+        let pos_unassigned = html.find("<b>🟡 Unassigned</b> (1)\n<blockquote>").unwrap();
+        let pos_in_progress = html
+            .find("<b>🔵 In Progress</b> (2)\n<blockquote>")
+            .unwrap();
+        let pos_draft = html.find("<b>📝 Draft PR</b> (1)\n<blockquote>").unwrap();
+        assert!(pos_review < pos_stale);
+        assert!(pos_stale < pos_unassigned);
+        assert!(pos_unassigned < pos_in_progress);
+        assert!(pos_in_progress < pos_draft);
+
         assert!(
             html.contains("<code>intelligence</code> <a href=\"https://git.example.com/5\">#5</a>")
         );
+        assert!(html.contains("#8</a> Fresh claimed issue — @alice\n"));
+        assert!(!html.contains("#8</a> Fresh claimed issue — @alice, 0d"));
+        assert!(html.contains("#9</a> Two day claimed issue — bob-dev, 2d"));
         assert!(html.contains("PR #18</a> Speed up prompt — @alice"));
+        assert!(html.contains("PR #19</a> WIP refactor — @alice"));
+        assert!(html.contains("PR #12</a> Stale ready PR — 4d, @alice"));
+        assert!(html.contains("Draft PR #14</a> Stale draft PR — 5d, @alice"));
         assert!(html.contains("</blockquote>"));
-        assert!(html.contains("#5"));
         assert!(!html.contains('·'));
+    }
+
+    #[test]
+    fn digest_fair_budget_preserves_in_progress_and_draft_when_unassigned_overflows() {
+        let unassigned = (1..=60)
+            .map(|n| DigestItem {
+                repo_alias: "intel".to_owned(),
+                repo_full_name: "org/intelligence".to_owned(),
+                number: n,
+                kind: WorkItemKind::Issue,
+                draft: false,
+                title: format!(
+                    "Long unassigned issue #{n} requiring investigation across multiple services"
+                ),
+                html_url: format!("https://git.example.com/org/intelligence/issues/{n}"),
+                author: "lead-dev".to_owned(),
+                assignees: vec![],
+                updated_at_unix: 970_000,
+            })
+            .collect();
+        let summary = DigestSummary {
+            now_unix: 1_000_000,
+            stale_days: 3,
+            unassigned,
+            in_progress: vec![
+                DigestItem {
+                    repo_alias: "intel".to_owned(),
+                    repo_full_name: "org/intelligence".to_owned(),
+                    number: 90,
+                    kind: WorkItemKind::Issue,
+                    draft: false,
+                    title: "Active claimed task one".to_owned(),
+                    html_url: "https://git.example.com/org/intelligence/issues/90".to_owned(),
+                    author: "lead-dev".to_owned(),
+                    assignees: vec!["alice-dev".to_owned()],
+                    updated_at_unix: 980_000,
+                },
+                DigestItem {
+                    repo_alias: "intel".to_owned(),
+                    repo_full_name: "org/intelligence".to_owned(),
+                    number: 91,
+                    kind: WorkItemKind::Issue,
+                    draft: false,
+                    title: "Active claimed task two".to_owned(),
+                    html_url: "https://git.example.com/org/intelligence/issues/91".to_owned(),
+                    author: "lead-dev".to_owned(),
+                    assignees: vec!["bob-dev".to_owned()],
+                    updated_at_unix: 980_000,
+                },
+            ],
+            draft_prs: vec![DigestItem {
+                repo_alias: "intel".to_owned(),
+                repo_full_name: "org/intelligence".to_owned(),
+                number: 120,
+                kind: WorkItemKind::PullRequest,
+                draft: true,
+                title: "WIP draft PR".to_owned(),
+                html_url: "https://git.example.com/org/intelligence/pulls/120".to_owned(),
+                author: "alice-dev".to_owned(),
+                assignees: vec![],
+                updated_at_unix: 980_000,
+            }],
+            prs_waiting_review: vec![DigestItem {
+                repo_alias: "intel".to_owned(),
+                repo_full_name: "org/intelligence".to_owned(),
+                number: 119,
+                kind: WorkItemKind::PullRequest,
+                draft: false,
+                title: "Ready PR for review".to_owned(),
+                html_url: "https://git.example.com/org/intelligence/pulls/119".to_owned(),
+                author: "alice-dev".to_owned(),
+                assignees: vec![],
+                updated_at_unix: 980_000,
+            }],
+            stale: vec![],
+        };
+
+        let html = render_lead_digest(&summary, &members(), true).unwrap();
+        assert!(html.chars().count() <= MAX_TELEGRAM_CHARS);
+        assert!(html.contains("<b>🟡 Unassigned</b> (60)"));
+        assert!(html.contains("… and "));
+        assert!(html.contains("<b>🟣 PR Waiting Review</b> (1)"));
+        assert!(html.contains("PR #119</a> Ready PR for review"));
+        assert!(html.contains("<b>🔵 In Progress</b> (2)"));
+        assert!(html.contains("#90</a> Active claimed task one — @alice"));
+        assert!(html.contains("#91</a> Active claimed task two — bob-dev"));
+        assert!(html.contains("<b>📝 Draft PR</b> (1)"));
+        assert!(html.contains("PR #120</a> WIP draft PR — @alice"));
     }
 
     #[test]
@@ -1369,9 +1746,12 @@ mod tests {
         );
 
         let stats = CockpitStats {
-            open_issues: 4,
+            open_issues: 5,
             unassigned_issues: 2,
-            open_prs: 1,
+            in_progress_issues: 2,
+            in_review_issues: 1,
+            prs_waiting_review: 1,
+            draft_prs: 1,
             stale_items: 1,
             assigned_to_me: 2,
         };
@@ -1383,8 +1763,13 @@ mod tests {
             role: MemberRole::Lead,
         };
         let (lead_html, lead_kb) = render_cockpit_home(Some(&lead), 1, &repos, &routes, &stats, 3);
-        assert!(lead_html.contains("<code>4</code> open issues"));
-        assert!(lead_html.contains("<code>1</code> open PR"));
+        assert!(lead_html.contains("<code>5</code> open issues"));
+        assert!(lead_html.contains("<code>2</code> unassigned"));
+        assert!(lead_html.contains("<code>2</code> in progress"));
+        assert!(lead_html.contains("<code>1</code> in review"));
+        assert!(lead_html.contains("<code>1</code> PR waiting review"));
+        assert!(lead_html.contains("<code>1</code> draft"));
+        assert!(lead_html.contains("<code>1</code> stale"));
         assert!(!lead_html.contains('·'));
         assert_eq!(lead_kb.inline_keyboard.len(), 3);
         assert_eq!(lead_kb.inline_keyboard[0][0].text, "✨ Feature");
@@ -1424,7 +1809,11 @@ mod tests {
         };
         let (mem_html, mem_kb) = render_cockpit_home(Some(&reg), 2, &repos, &routes, &stats, 3);
         assert!(mem_html.contains("<code>2</code> assigned to you"));
+        assert!(mem_html.contains("<code>2</code> unassigned"));
+        assert!(mem_html.contains("<code>2</code> in progress"));
+        assert!(mem_html.contains("<code>1</code> PR waiting review (1 draft)"));
         assert!(mem_html.contains("<b>🙋 Claim</b> (or <b>🤝 Join</b>)"));
+        assert!(!mem_html.contains('·'));
         assert_eq!(mem_kb.inline_keyboard.len(), 1);
         assert_eq!(
             mem_kb.inline_keyboard[0][0].callback_data.as_deref(),

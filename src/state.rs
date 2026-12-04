@@ -421,12 +421,15 @@ impl StateStore {
         stale_days: u32,
     ) -> Result<DigestSummary, StateError> {
         self.with_conn(move |conn| {
-            let mut stmt = conn.prepare(
-                "SELECT repo_alias, repo_full_name, number, kind, title, html_url, author, assignees_json, updated_at_unix
-                 FROM work_items
-                 WHERE state = 'open'
-                 ORDER BY updated_at_unix ASC, repo_alias ASC, number ASC",
-            )?;
+            let sql = format!(
+                "SELECT w.repo_alias, w.repo_full_name, w.number, w.kind, w.title, w.html_url,
+                        w.author, w.assignees_json, w.draft, w.updated_at_unix,
+                        {HAS_OPEN_READY_PR_SQL} AS has_open_ready_pr
+                 FROM work_items w
+                 WHERE w.state = 'open'
+                 ORDER BY w.updated_at_unix ASC, w.repo_alias ASC, w.number ASC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
 
             let rows = stmt.query_map([], |r| {
                 Ok((
@@ -439,13 +442,17 @@ impl StateStore {
                     r.get::<_, String>(6)?,
                     r.get::<_, String>(7)?,
                     r.get::<_, i64>(8)?,
+                    r.get::<_, i64>(9)?,
+                    r.get::<_, i64>(10)?,
                 ))
             })?;
 
             let stale_cutoff = now_unix - i64::from(stale_days) * 86_400;
             let mut unassigned = Vec::new();
-            let mut stale = Vec::new();
+            let mut in_progress = Vec::new();
+            let mut draft_prs = Vec::new();
             let mut prs_waiting_review = Vec::new();
+            let mut stale = Vec::new();
 
             for row in rows {
                 let (
@@ -457,27 +464,34 @@ impl StateStore {
                     html_url,
                     author,
                     assignees_json,
+                    draft,
                     updated_at_unix,
+                    has_open_ready_pr,
                 ) = row?;
                 let kind = WorkItemKind::parse(&kind_str).map_err(StateError::CorruptData)?;
                 let assignees: Vec<String> = serde_json::from_str(&assignees_json)?;
+                let draft = draft != 0;
+                let stage = classify_open_item(kind, &assignees, draft, has_open_ready_pr != 0);
                 let item = DigestItem {
                     repo_alias,
                     repo_full_name,
                     number: number as u64,
                     kind,
+                    draft,
                     title,
                     html_url,
                     author,
                     assignees,
                     updated_at_unix,
                 };
-                if item.kind == WorkItemKind::PullRequest {
-                    prs_waiting_review.push(item.clone());
-                } else if item.assignees.is_empty() {
-                    unassigned.push(item.clone());
+                match stage {
+                    OpenStage::Unassigned => unassigned.push(item.clone()),
+                    OpenStage::InProgress => in_progress.push(item.clone()),
+                    OpenStage::DraftPr => draft_prs.push(item.clone()),
+                    OpenStage::PrWaitingReview => prs_waiting_review.push(item.clone()),
+                    OpenStage::InReview => {}
                 }
-                if item.updated_at_unix <= stale_cutoff {
+                if stage != OpenStage::InReview && item.updated_at_unix <= stale_cutoff {
                     stale.push(item);
                 }
             }
@@ -486,8 +500,10 @@ impl StateStore {
                 now_unix,
                 stale_days,
                 unassigned,
-                stale,
+                in_progress,
+                draft_prs,
                 prs_waiting_review,
+                stale,
             })
         })
         .await
@@ -501,16 +517,20 @@ impl StateStore {
     ) -> Result<CockpitStats, StateError> {
         let login_lower = forge_login.to_ascii_lowercase();
         self.with_conn(move |conn| {
-            let mut stmt = conn.prepare(
-                "SELECT kind, assignees_json, updated_at_unix
-                 FROM work_items
-                 WHERE state = 'open'",
-            )?;
+            let sql = format!(
+                "SELECT w.kind, w.assignees_json, w.draft, w.updated_at_unix,
+                        {HAS_OPEN_READY_PR_SQL} AS has_open_ready_pr
+                 FROM work_items w
+                 WHERE w.state = 'open'"
+            );
+            let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
                 ))
             })?;
 
@@ -518,22 +538,33 @@ impl StateStore {
             let mut stats = CockpitStats::default();
 
             for row in rows {
-                let (kind_str, assignees_json, updated_at_unix) = row?;
+                let (kind_str, assignees_json, draft, updated_at_unix, has_open_ready_pr) = row?;
                 let kind = WorkItemKind::parse(&kind_str).map_err(StateError::CorruptData)?;
                 let assignees: Vec<String> = serde_json::from_str(&assignees_json)?;
+                let stage =
+                    classify_open_item(kind, &assignees, draft != 0, has_open_ready_pr != 0);
 
-                match kind {
-                    WorkItemKind::Issue => {
+                match stage {
+                    OpenStage::Unassigned => {
                         stats.open_issues += 1;
-                        if assignees.is_empty() {
-                            stats.unassigned_issues += 1;
-                        }
+                        stats.unassigned_issues += 1;
                     }
-                    WorkItemKind::PullRequest => {
-                        stats.open_prs += 1;
+                    OpenStage::InProgress => {
+                        stats.open_issues += 1;
+                        stats.in_progress_issues += 1;
+                    }
+                    OpenStage::InReview => {
+                        stats.open_issues += 1;
+                        stats.in_review_issues += 1;
+                    }
+                    OpenStage::DraftPr => {
+                        stats.draft_prs += 1;
+                    }
+                    OpenStage::PrWaitingReview => {
+                        stats.prs_waiting_review += 1;
                     }
                 }
-                if updated_at_unix <= stale_cutoff {
+                if stage != OpenStage::InReview && updated_at_unix <= stale_cutoff {
                     stats.stale_items += 1;
                 }
                 if !login_lower.is_empty()
@@ -611,6 +642,53 @@ impl StateStore {
             Ok(())
         })
         .await
+    }
+}
+
+const HAS_OPEN_READY_PR_SQL: &str = "(w.kind = 'issue' AND EXISTS (
+    SELECT 1
+    FROM pr_issue_links l
+    JOIN work_items pr
+      ON pr.repo_alias = l.repo_alias AND pr.number = l.pr_number
+    WHERE l.repo_alias = w.repo_alias
+      AND l.issue_number = w.number
+      AND pr.kind = 'pull_request'
+      AND pr.state = 'open'
+      AND pr.draft = 0
+))";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpenStage {
+    Unassigned,
+    InProgress,
+    InReview,
+    DraftPr,
+    PrWaitingReview,
+}
+
+fn classify_open_item(
+    kind: WorkItemKind,
+    assignees: &[String],
+    draft: bool,
+    has_open_ready_pr: bool,
+) -> OpenStage {
+    match kind {
+        WorkItemKind::Issue => {
+            if has_open_ready_pr {
+                OpenStage::InReview
+            } else if !assignees.is_empty() {
+                OpenStage::InProgress
+            } else {
+                OpenStage::Unassigned
+            }
+        }
+        WorkItemKind::PullRequest => {
+            if draft {
+                OpenStage::DraftPr
+            } else {
+                OpenStage::PrWaitingReview
+            }
+        }
     }
 }
 
@@ -805,8 +883,103 @@ mod tests {
         let digest = store.query_digest_summary(300_000, 3).await.unwrap();
         assert_eq!(digest.unassigned.len(), 1);
         assert_eq!(digest.unassigned[0].repo_display_name(), "intelligence");
+        assert!(digest.in_progress.is_empty());
+        assert!(digest.draft_prs.is_empty());
         assert_eq!(digest.prs_waiting_review.len(), 1);
         assert_eq!(digest.stale.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn classifies_digest_and_cockpit_stats_across_all_open_stages() {
+        let store = StateStore::open_in_memory().await.unwrap();
+        let now = 500_000;
+        let fresh = now - 10_000;
+        let stale_ts = now - 4 * 86_400;
+
+        // #1: Unassigned & stale
+        store
+            .upsert_work_item(&sample_issue(1, vec![], stale_ts))
+            .await
+            .unwrap();
+        // #2: Claimed without PR & stale -> In Progress + Stale
+        store
+            .upsert_work_item(&sample_issue(2, vec!["bob"], stale_ts))
+            .await
+            .unwrap();
+        // #3: Claimed + linked only to draft PR #10 -> stays In Progress (fresh)
+        store
+            .upsert_work_item(&sample_issue(3, vec!["alice"], fresh))
+            .await
+            .unwrap();
+        let mut draft_pr = sample_issue(10, vec![], fresh);
+        draft_pr.kind = WorkItemKind::PullRequest;
+        draft_pr.draft = true;
+        store.upsert_work_item(&draft_pr).await.unwrap();
+        store.replace_pr_links("intel", 10, &[3]).await.unwrap();
+
+        // #4: Claimed + linked to open ready PR #11 -> In Review (excluded from In Progress & Stale)
+        store
+            .upsert_work_item(&sample_issue(4, vec!["alice"], stale_ts))
+            .await
+            .unwrap();
+        let mut ready_pr = sample_issue(11, vec![], fresh);
+        ready_pr.kind = WorkItemKind::PullRequest;
+        ready_pr.draft = false;
+        store.upsert_work_item(&ready_pr).await.unwrap();
+        store.replace_pr_links("intel", 11, &[4]).await.unwrap();
+
+        let digest = store.query_digest_summary(now, 3).await.unwrap();
+        assert_eq!(
+            digest
+                .unassigned
+                .iter()
+                .map(|i| i.number)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
+        assert_eq!(
+            digest
+                .in_progress
+                .iter()
+                .map(|i| i.number)
+                .collect::<Vec<_>>(),
+            vec![2, 3]
+        );
+        assert_eq!(
+            digest
+                .draft_prs
+                .iter()
+                .map(|i| i.number)
+                .collect::<Vec<_>>(),
+            vec![10]
+        );
+        assert_eq!(
+            digest
+                .prs_waiting_review
+                .iter()
+                .map(|i| i.number)
+                .collect::<Vec<_>>(),
+            vec![11]
+        );
+        assert_eq!(
+            digest.stale.iter().map(|i| i.number).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+
+        let stats = store.query_cockpit_stats("alice", now, 3).await.unwrap();
+        assert_eq!(
+            stats,
+            CockpitStats {
+                open_issues: 4,
+                unassigned_issues: 1,
+                in_progress_issues: 2,
+                in_review_issues: 1,
+                prs_waiting_review: 1,
+                draft_prs: 1,
+                stale_items: 2,
+                assigned_to_me: 2,
+            }
+        );
     }
 
     #[tokio::test]

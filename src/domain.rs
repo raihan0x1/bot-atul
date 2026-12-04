@@ -263,6 +263,7 @@ pub struct DigestItem {
     pub repo_full_name: String,
     pub number: u64,
     pub kind: WorkItemKind,
+    pub draft: bool,
     pub title: String,
     pub html_url: String,
     pub author: String,
@@ -282,15 +283,20 @@ pub struct DigestSummary {
     pub now_unix: i64,
     pub stale_days: u32,
     pub unassigned: Vec<DigestItem>,
-    pub stale: Vec<DigestItem>,
+    pub in_progress: Vec<DigestItem>,
+    pub draft_prs: Vec<DigestItem>,
     pub prs_waiting_review: Vec<DigestItem>,
+    pub stale: Vec<DigestItem>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CockpitStats {
     pub open_issues: usize,
     pub unassigned_issues: usize,
-    pub open_prs: usize,
+    pub in_progress_issues: usize,
+    pub in_review_issues: usize,
+    pub prs_waiting_review: usize,
+    pub draft_prs: usize,
     pub stale_items: usize,
     pub assigned_to_me: usize,
 }

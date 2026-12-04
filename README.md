@@ -7,7 +7,7 @@ Self-hosted, single-binary Rust service that turns a Telegram Forum Group into a
 - **Living Cards (No Notification Spam):** Tracks issues and pull requests via incremental Forge polling (default `15s`) and edits one message in place per Work Item using content-hash deduplication.
 - **Label → Forum Topic Routing:** Ordered `first-match-wins` rules map Work Items into specific Forum Topics without duplicating cards.
 - **PR-to-Issue Merging:** Pull requests referencing `Closes #N` / `Fixes #N` / `Part of #N` update the parent issue's Living Card inline instead of creating a second card.
-- **Weekday Lead Digest:** Posts a scheduled summary (unassigned Work Items, stale items, PRs waiting review) to your chosen Forum Topic.
+- **Weekday Lead Digest:** Posts a scheduled summary (unassigned and in-progress Work Items, stale items, draft PRs, and PRs waiting review) to your chosen Forum Topic.
 - **Lightweight Write-Back:** Inline `🙋 Claim` button (transitions to `🤝 Join` once assigned, appending assignees atomically for any mapped member) and `/new <repo_alias> <label> <title>` command (restricted to `role = "lead"`) with Telegram provenance attribution.
 - **Zero Webhooks / Zero Open Ports:** Outbound-only HTTPS polling + embedded SQLite (`WAL` mode), ideal behind NAT/VPN or on repos without admin rights.
 

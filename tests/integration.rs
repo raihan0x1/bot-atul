@@ -876,6 +876,8 @@ async fn engine_end_to_end_living_cards_pr_merge_claim_new_and_digest() {
     assert!(digest_html.contains("Unassigned"));
     assert!(digest_html.contains("Stale"));
     assert!(digest_html.contains("PR Waiting Review"));
+    assert!(digest_html.contains("PR #3"));
+    assert!(!digest_html.contains("<b>🔵 In Progress</b>"));
 
     // 8. `/start`, DM `Refresh` & `Digest Preview`, and unmapped `/help`.
     engine
@@ -923,8 +925,11 @@ async fn engine_end_to_end_living_cards_pr_merge_claim_new_and_digest() {
     let tg_reqs = tg_server.take_requests();
     assert_eq!(tg_reqs.len(), 2);
     let start_body: Value = serde_json::from_str(&tg_reqs[0].body).unwrap();
-    assert!(start_body["text"].as_str().unwrap().contains("Cockpit"));
-    assert!(start_body["text"].as_str().unwrap().contains("open issues"));
+    let start_text = start_body["text"].as_str().unwrap();
+    assert!(start_text.contains("Cockpit"));
+    assert!(start_text.contains("open issues"));
+    assert!(start_text.contains("in progress"));
+    assert!(start_text.contains("in review"));
     assert_eq!(
         start_body["reply_markup"]["inline_keyboard"][0][0]["callback_data"],
         json!("n:l:spec")
