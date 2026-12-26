@@ -1,4 +1,10 @@
-# bot-atul — Telegram Forum Cockpit
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./docs/banner-dark.webp">
+  <img alt="raihan0x1/bot-atul — Telegram Forum cockpit for Git Forges" src="./docs/banner-light.webp">
+</picture>
+
+[![CI](https://img.shields.io/github/actions/workflow/status/raihan0x1/bot-atul/ci.yml?branch=main&style=flat-square&label=CI&labelColor=121A2E)](https://github.com/raihan0x1/bot-atul/actions/workflows/ci.yml)
+[![License](https://img.shields.io/github/license/raihan0x1/bot-atul?style=flat-square&label=License&labelColor=121A2E&color=1E5141)](./LICENSE)
 
 Self-hosted, single-binary Rust service that turns a Telegram Forum Group into a live engineering cockpit backed by your Git Forge (`Gitea` first, `GitHub`-ready architecture).
 
@@ -43,3 +49,7 @@ cargo build --release --locked
 ```
 
 See [GLOSSARY.md](./GLOSSARY.md) for canonical domain terms and [`docs/adr/`](./docs/adr) for architecture decisions.
+
+## License
+
+MIT — see [LICENSE](./LICENSE).
